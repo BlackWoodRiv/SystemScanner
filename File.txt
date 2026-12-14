@@ -1,0 +1,3567 @@
+using ClosedXML.Excel;
+using Microsoft.Win32;
+using Spectre.Console;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Xml;
+using System.Xml.Linq;
+using System.Xml.XPath;
+using Color = Spectre.Console.Color;
+using LoadOptions = System.Xml.Linq.LoadOptions;
+
+namespace ConfigScanner
+{
+    // ============================================================
+    // MODELS
+    // ============================================================
+    public enum Severity { Info = 0, Low = 1, Medium = 2, High = 3, Critical = 4 }
+
+    public sealed class Finding
+    {
+        public string RuleId = "";
+        public string Title = "";
+        public string Category = "";
+        public Severity Severity = Severity.Medium;
+        public string Target = "";
+        public string? File;
+        public int? Line;
+        public string Evidence = "";
+        public string Remediation = "";
+        public string? Cwe;
+        public string? Owasp;
+        public string Confidence = "high";
+        public string Source = "TEXT";
+        public string Key => $"{RuleId}|{Target}|{File}|{Line}|{Evidence}";
+    }
+
+    public sealed class RuleDef
+    {
+        public string Id = ""; public string Title = ""; public Severity Severity = Severity.Medium;
+        public string Category = "config"; public string? Cwe; public string? Owasp;
+        public string Remediation = ""; public string Confidence = "high"; public bool Enabled = true;
+        public string Kind = "builtin";
+        public string[]? Files; public string[]? Paths; public bool Directories;
+        public string? Scope; public string? Pattern; public string? ExcludePattern;
+        public string? KeyPattern; public string? ExcludeKeyPattern;
+        public string? ValuePattern; public string? ContextPattern;
+        public string? SecretGroup; public bool Secret; public string? XPath;
+        public int? MaxFileKb;
+    }
+
+    public sealed class PeInfo { public string? Company, Product, FileVersion, ProductVersion, DotNetVersion; public int Count; public List<string> Samples = new(); }
+    public sealed class FileAgg
+    {
+        public string Path = ""; public long Size; public DateTime Modified, Created; public int Critical, High, Medium, Low, Info; public string Drive = "OTHER";
+        public int Total => Critical + High + Medium + Low + Info;
+        public int RiskScore => Critical * 100 + High * 50 + Medium * 10 + Low * 2 + Info;
+    }
+    public sealed class SensitiveArtifact { public string Path = "", Description = ""; public long Size; public DateTime Modified; }
+    public sealed class DuplicateSecret { public string Category = "", Value = ""; public List<string> Locations = new(); }
+    public sealed class DecodedToken { public string File = ""; public int Line; public string Type = "", Original = "", Decoded = ""; }
+    public sealed class ScanStats { public long FilesVisited, FilesScanned, FilesFailed, LinesScanned, BytesScanned; }
+    public sealed class CollectorErrors { public ConcurrentBag<string> AccessDenied = new(), FileLocked = new(), TooLarge = new(); public int ReparseSkipped; }
+
+    public sealed class HostSecurity
+    {
+        public int? Smb1Explicit; public List<TlsState> Tls = new();
+        public bool? RdpEnabled, RdpNla; public int? RdpPort;
+        public bool? UacEnabled, DefenderRealtimeDisabledByPolicy;
+        public bool AutoAdminLogon, DefaultPasswordPresent;
+    }
+    public sealed class TlsState { public string Protocol = ""; public int? Enabled, DisabledByDefault; public bool EffectivelyEnabled; }
+
+    public sealed class FirewallProfile { public string Name = ""; public bool? Enabled; public string? DefaultInbound, DefaultOutbound; }
+    public sealed class FirewallRule
+    {
+        public string Id = "", Name = "", Direction = "", Action = "", Protocol = "Any", Source = "local";
+        public bool Enabled = true;
+        public List<string> LocalPorts = new(), RemotePorts = new(), LocalAddresses = new(), RemoteAddresses = new(), Profiles = new();
+        public string? Program, Service, Group;
+    }
+    public sealed class ListenerRow
+    {
+        public string Protocol = "", Address = "", State = "LISTEN"; public int Port, Pid;
+        public string? Process, ProcessPath, AppPool, Verdict, ReachableFrom;
+        public string Scope = "specific"; public List<string> MatchedRules = new();
+    }
+
+    public sealed class IisInfo
+    {
+        public bool Installed; public string? Version, ConfigPath;
+        public List<IisSite> Sites = new(); public List<IisAppPool> AppPools = new();
+    }
+    public sealed class IisSite
+    {
+        public string Name = ""; public long Id;
+        public List<IisBinding> Bindings = new();
+        public List<IisApp> Applications = new();
+        public string? LogDirectory; public bool LogEnabled = true;
+        public Dictionary<string, bool> Authentication = new();
+    }
+    public sealed class IisBinding { public string Protocol = "", Address = "", Host = ""; public int Port; public string? SslFlags; }
+    public sealed class IisApp { public string Path = "/"; public string? AppPool, PhysicalPath; }
+    public sealed class IisAppPool
+    {
+        public string Name = ""; public string? ManagedRuntimeVersion = "v4.0", PipelineMode = "Integrated", UserName, StartMode;
+        public bool Enable32Bit; public string IdentityType = "ApplicationPoolIdentity";
+        public List<(string Name, string ValueMasked)> EnvVars = new();
+    }
+
+    public sealed class OsInfo
+    {
+        public string Caption = "", Version = "", Arch = "";
+        public int Build; public int Ubr; public string? Edition, DisplayVersion;
+        public DateTime? InstallDateUtc, LastBootUtc;
+    }
+    // (ساده‌شده) ServiceRow واقعی:
+    public sealed class ServiceInfo2 { public string Name = "", DisplayName = "", State = "", StartMode = "", Account = "", Path = ""; public bool IsWindowsComponent; }
+    public sealed class HotfixRow { public string Id = ""; public string? Description; public DateTime? InstalledOn; }
+    public sealed class CertRow
+    {
+        public string Store = "", Subject = "", Issuer = "", Thumbprint = "";
+        public DateTime NotBefore, NotAfter;
+        public string SignatureAlgorithm = "", KeyAlgorithm = "";
+        public int KeySize; public bool HasPrivateKey;
+        public List<string> DnsNames = new();
+    }
+    public sealed class DotNetRuntimeRow { public string Name = "", Version = "", Path = ""; }
+
+    public sealed class HostInfo
+    {
+        public OsInfo Os = new();
+        public List<HotfixRow> Hotfixes = new();
+        public List<ServiceInfo2> Services = new();
+        public List<CertRow> Certificates = new();
+        public List<DotNetRuntimeRow> DotNetRuntimes = new();
+        public string? DotNetFrameworkVersion; public int? DotNetFrameworkRelease;
+        public HostSecurity Security = new();
+    }
+
+    public sealed class NetworkInfo
+    {
+        public List<FirewallProfile> Profiles = new();
+        public List<FirewallRule> Rules = new();
+        public List<ListenerRow> Listeners = new();
+    }
+
+    public sealed class LifecycleData
+    {
+        public Dictionary<string, string> Dotnet = new();
+        public Dictionary<string, string> WindowsServerBuild = new();
+        public Dictionary<string, string> WindowsServerNames = new();
+        public Dictionary<string, string> SqlServerMajor = new();
+        public int DotnetFrameworkMinSupportedRelease = 394802;
+    }
+
+    // ============================================================
+    // REDACTOR — single choke point, never leak secrets
+    // ============================================================
+    public static class Redactor
+    {
+        private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(1);
+        private const string MaskPrefix = "****[";
+
+        public static string Mask(string? v)
+        {
+            if (string.IsNullOrEmpty(v)) return "";
+            var h = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(v)))[..6].ToLowerInvariant();
+            return $"{MaskPrefix}len={v.Length},fp={h}]";
+        }
+        public static bool IsMasked(string? v) => v != null && v.StartsWith(MaskPrefix, StringComparison.Ordinal);
+
+        private static readonly Regex Placeholder = new(
+            @"^\s*(\{\{?.*\}\}?|\$\{.*\}|\$\(.*\)|#\{.*\}#?|%[^%]+%|<[^>]+>|\*{3,}|x{3,}|\.{3,}|null|undefined)\s*$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled, Timeout);
+
+        public static bool IsPlaceholder(string? v) => string.IsNullOrWhiteSpace(v) || IsMasked(v) || Placeholder.IsMatch(v);
+
+        private static readonly Regex[] LinePatterns =
+        {
+            new(@"(?i)(?:password|passwd|pwd|secret|apikey|api_key|accountkey|sharedaccesskey|client_secret|private_key)\s*=\s*(?<secret>[^;""'<>\r\n]+)", RegexOptions.Compiled, Timeout),
+            new(@"(?i)\b(?:password|passwd|pwd|secret|validationKey|decryptionKey|apikey|api_key|accountkey)\s*=\s*""(?<secret>[^""]+)""", RegexOptions.Compiled, Timeout),
+            new(@"(?i)""[A-Za-z0-9_.:-]*(?:password|passwd|pwd|secret|apikey|api_key|token|accesskey|privatekey|connectionstring)[A-Za-z0-9_.:-]*""\s*:\s*""(?<secret>[^""]+)""", RegexOptions.Compiled, Timeout),
+            new(@"://[^/\s:@""']+:(?<secret>[^/\s@""']+)@", RegexOptions.Compiled, Timeout),
+            new(@"(?<secret>AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_live_[0-9A-Za-z]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20})", RegexOptions.Compiled, Timeout),
+            new(@"(?<secret>eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})", RegexOptions.Compiled, Timeout),
+            new(@"(?i)[?&]sig=(?<secret>[A-Za-z0-9%+/=]{20,})", RegexOptions.Compiled, Timeout),
+        };
+
+        public static string RedactLine(string? line, int max = 240)
+        {
+            if (string.IsNullOrEmpty(line)) return "";
+            var s = line.Trim();
+            foreach (var rx in LinePatterns)
+            {
+                try { s = ReplaceSecretGroup(s, rx); }
+                catch (RegexMatchTimeoutException) { return "[line withheld: pattern timeout]"; }
+            }
+            return s.Length > max ? s[..max] + "…" : s;
+        }
+
+        public static string ReplaceSecretGroup(string input, Regex rx, string group = "secret")
+        {
+            var matches = rx.Matches(input);
+            if (matches.Count == 0) return input;
+            var sb = new StringBuilder(input);
+            for (int i = matches.Count - 1; i >= 0; i--)
+            {
+                var g = matches[i].Groups[group];
+                if (!g.Success || IsMasked(g.Value) || string.IsNullOrWhiteSpace(g.Value)) continue;
+                sb.Remove(g.Index, g.Length).Insert(g.Index, Mask(g.Value));
+            }
+            return sb.ToString();
+        }
+    }
+
+    // ============================================================
+    // GLOB
+    // ============================================================
+    public static class Glob
+    {
+        private static readonly ConcurrentDictionary<string, Regex> Cache = new();
+        public static bool IsMatch(string text, string glob)
+        {
+            var rx = Cache.GetOrAdd(glob, g => new Regex("^" + Regex.Escape(g).Replace(@"\*", ".*").Replace(@"\?", ".") + "$",
+                RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant));
+            return rx.IsMatch(text);
+        }
+        public static bool IsMatchAny(string text, IEnumerable<string>? globs) => globs != null && globs.Any(g => IsMatch(text, g));
+    }
+
+    // ============================================================
+    // CONFIG PARSERS
+    // ============================================================
+    public sealed record JsonLeaf(string Path, string Value, int Line);
+
+    public static class ConfigParsers
+    {
+        public static List<JsonLeaf> FlattenJson(string text)
+        {
+            var result = new List<JsonLeaf>();
+            var bytes = Encoding.UTF8.GetBytes(text);
+            var lineStarts = new List<int> { 0 };
+            for (int i = 0; i < bytes.Length; i++) if (bytes[i] == (byte)'\n') lineStarts.Add(i + 1);
+            int LineOf(long pos) { int idx = lineStarts.BinarySearch((int)pos); return idx >= 0 ? idx + 1 : ~idx; }
+
+            var path = new List<string>();
+            var containers = new Stack<(bool isArray, int index, bool addedSegment)>();
+            string? pending = null;
+
+            try
+            {
+                var reader = new Utf8JsonReader(bytes, new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                while (reader.Read())
+                {
+                    switch (reader.TokenType)
+                    {
+                        case JsonTokenType.PropertyName: pending = reader.GetString(); break;
+                        case JsonTokenType.StartObject:
+                        case JsonTokenType.StartArray:
+                            bool added = false;
+                            if (containers.Count > 0) { path.Add(NextSegment(containers, ref pending)); added = true; }
+                            containers.Push((reader.TokenType == JsonTokenType.StartArray, 0, added));
+                            break;
+                        case JsonTokenType.EndObject:
+                        case JsonTokenType.EndArray:
+                            var c = containers.Pop();
+                            if (c.addedSegment && path.Count > 0) path.RemoveAt(path.Count - 1);
+                            break;
+                        default:
+                            if (containers.Count == 0) break;
+                            var seg = NextSegment(containers, ref pending);
+                            string value = reader.TokenType switch
+                            {
+                                JsonTokenType.String => reader.GetString() ?? "",
+                                JsonTokenType.Number => Encoding.UTF8.GetString(reader.ValueSpan),
+                                JsonTokenType.True => "true",
+                                JsonTokenType.False => "false",
+                                _ => "null",
+                            };
+                            var full = string.Join(':', path.Append(seg));
+                            result.Add(new JsonLeaf(full, value, LineOf(reader.TokenStartIndex)));
+                            break;
+                    }
+                }
+            }
+            catch (JsonException) { }
+            return result;
+        }
+
+        private static string NextSegment(Stack<(bool isArray, int index, bool addedSegment)> containers, ref string? pending)
+        {
+            var top = containers.Pop();
+            string seg;
+            if (top.isArray) { seg = top.index.ToString(); top = top with { index = top.index + 1 }; }
+            else { seg = pending ?? ""; pending = null; }
+            containers.Push(top);
+            return seg;
+        }
+
+        public static XDocument? LoadXml(string text)
+        {
+            try
+            {
+                var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, IgnoreComments = true };
+                using var sr = new StringReader(text);
+                using var xr = XmlReader.Create(sr, settings);
+                var doc = XDocument.Load(xr, LoadOptions.SetLineInfo);
+                StripNamespaces(doc);
+                return doc;
+            }
+            catch (XmlException) { return null; }
+        }
+
+        private static void StripNamespaces(XDocument doc)
+        {
+            foreach (var e in doc.Descendants().ToList())
+            {
+                e.Name = e.Name.LocalName;
+                foreach (var a in e.Attributes().ToList())
+                {
+                    if (a.IsNamespaceDeclaration) { a.Remove(); continue; }
+                    if (a.Name.Namespace != XNamespace.None)
+                    {
+                        var (ln, v) = (a.Name.LocalName, a.Value);
+                        a.Remove();
+                        if (e.Attribute(ln) == null) e.SetAttributeValue(ln, v);
+                    }
+                }
+            }
+        }
+    }
+
+    // ============================================================
+    // XML TOOLS
+    // ============================================================
+    public static class XmlTools
+    {
+        private static readonly Regex SensitiveAttr = new(@"(?i)^(password|passwd|pwd|secret|.+key|token|connectionstring|.*credential.*|sas.*)$", RegexOptions.Compiled);
+        private static readonly Regex SensitiveName = new(@"(?i)(password|passwd|pwd|secret|apikey|api_key|token|accesskey|privatekey|connectionstring|credential|sas)", RegexOptions.Compiled);
+
+        public static string StartTag(XElement e, bool maskAll, string? overrideAttr = null, string? overrideValue = null)
+        {
+            var sb = new StringBuilder("<").Append(e.Name.LocalName);
+            var keyName = (string?)e.Attribute("key") ?? (string?)e.Attribute("name") ?? "";
+            bool sensitiveContext = SensitiveName.IsMatch(keyName);
+            foreach (var a in e.Attributes())
+            {
+                var n = a.Name.LocalName;
+                string v = a.Value;
+                if (overrideAttr != null && n == overrideAttr && overrideValue != null) v = overrideValue;
+                else if (!maskAll && n.Equals("connectionString", StringComparison.OrdinalIgnoreCase)) v = Redactor.RedactLine(v, 400);
+                else if (maskAll || (n != "key" && SensitiveAttr.IsMatch(n)) || (sensitiveContext && n.Equals("value", StringComparison.OrdinalIgnoreCase)))
+                    v = Redactor.IsMasked(v) ? v : Redactor.Mask(v);
+                sb.Append(' ').Append(n).Append("=\"").Append(v).Append('"');
+            }
+            sb.Append(e.HasElements || !e.IsEmpty ? ">" : "/>");
+            return sb.ToString();
+        }
+    }
+
+    // ============================================================
+    // LIFECYCLE (EOL database — embedded)
+    // ============================================================
+    public static class Lifecycle
+    {
+        public static readonly LifecycleData Data = new()
+        {
+            Dotnet = new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["1.0"] = "2019-06-27",
+                ["1.1"] = "2019-06-27",
+                ["2.0"] = "2018-10-01",
+                ["2.1"] = "2021-08-21",
+                ["2.2"] = "2019-12-23",
+                ["3.0"] = "2020-03-03",
+                ["3.1"] = "2022-12-13",
+                ["5.0"] = "2022-05-10",
+                ["6.0"] = "2024-11-12",
+                ["7.0"] = "2024-05-14",
+                ["8.0"] = "2026-11-10",
+                ["9.0"] = "2026-11-10",
+                ["10.0"] = "2028-11-14",
+            },
+            WindowsServerBuild = new()
+            {
+                ["7601"] = "2020-01-14",
+                ["9200"] = "2023-10-10",
+                ["9600"] = "2023-10-10",
+                ["14393"] = "2027-01-12",
+                ["17763"] = "2029-01-09",
+                ["20348"] = "2031-10-14",
+            },
+            WindowsServerNames = new()
+            {
+                ["7601"] = "Windows Server 2008 R2",
+                ["9200"] = "Windows Server 2012",
+                ["9600"] = "Windows Server 2012 R2",
+                ["14393"] = "Windows Server 2016",
+                ["17763"] = "Windows Server 2019",
+                ["20348"] = "Windows Server 2022",
+                ["26100"] = "Windows Server 2025",
+            },
+            SqlServerMajor = new()
+            {
+                ["9"] = "2016-04-12",
+                ["10"] = "2019-07-09",
+                ["11"] = "2022-07-12",
+                ["12"] = "2024-07-09",
+                ["13"] = "2026-07-14",
+                ["14"] = "2027-10-12",
+                ["15"] = "2030-01-08",
+                ["16"] = "2033-01-11",
+            },
+        };
+
+        public static bool Passed(string? date, DateTime now) =>
+            DateTime.TryParse(date, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var d) && d < now;
+    }
+
+    // ============================================================
+    // GLOBAL STATE
+    // ============================================================
+    public static class State
+    {
+        public static ConcurrentDictionary<string, Finding> Findings = new();
+        public static ConcurrentDictionary<string, PeInfo> Pe = new();
+        public static ConcurrentDictionary<string, FileAgg> Files = new();
+        public static ConcurrentBag<SensitiveArtifact> Artifacts = new();
+        public static ConcurrentDictionary<string, int> RuleHits = new();
+        public static ConcurrentDictionary<string, string> FileToDrive = new(StringComparer.OrdinalIgnoreCase);
+        public static ScanStats Stats = new();
+        public static CollectorErrors Errors = new();
+        public static HostInfo Host = new();
+        public static NetworkInfo Network = new();
+        public static IisInfo Iis = new();
+        public static DateTime ScanStart, ScanEnd;
+        public static bool IsAdmin;
+
+        public static void Emit(RuleDef r, string target, string evidence, string? file = null, int? line = null,
+                                Severity? sev = null, string? confidence = null, string source = "TEXT")
+        {
+            if (!r.Enabled) return;
+            var ev = Redactor.RedactLine(evidence, 400);
+            var f = new Finding
+            {
+                RuleId = r.Id,
+                Title = r.Title,
+                Category = r.Category,
+                Severity = sev ?? r.Severity,
+                Target = target,
+                File = file,
+                Line = line,
+                Evidence = ev,
+                Remediation = r.Remediation,
+                Cwe = r.Cwe,
+                Owasp = r.Owasp,
+                Confidence = confidence ?? r.Confidence,
+                Source = source,
+            };
+            if (Findings.TryAdd(f.Key, f))
+            {
+                RuleHits.AddOrUpdate(r.Id, 1, (_, v) => v + 1);
+                if (file != null)
+                {
+                    Files.AddOrUpdate(file, pth =>
+                    {
+                        var ff = new FileAgg { Path = pth, Drive = DriveOf(pth) };
+                        try { var fi = new FileInfo(pth); ff.Size = fi.Length; ff.Modified = fi.LastWriteTime; ff.Created = fi.CreationTime; } catch { }
+                        IncrementSev(ff, f.Severity); return ff;
+                    }, (_, ex) => { lock (ex) IncrementSev(ex, f.Severity); return ex; });
+                }
+            }
+        }
+
+        private static void IncrementSev(FileAgg ff, Severity s)
+        {
+            switch (s)
+            {
+                case Severity.Critical: ff.Critical++; break;
+                case Severity.High: ff.High++; break;
+                case Severity.Medium: ff.Medium++; break;
+                case Severity.Low: ff.Low++; break;
+                case Severity.Info: ff.Info++; break;
+            }
+        }
+
+        private static string DriveOf(string path)
+        {
+            if (FileToDrive.TryGetValue(path, out var d)) return d;
+            try { var r = Path.GetPathRoot(path); return string.IsNullOrEmpty(r) ? "OTHER" : r.TrimEnd('\\', '/') + "\\"; } catch { return "OTHER"; }
+        }
+    }
+
+    // ============================================================
+    // RULE CATALOG (data-driven, built in code)
+    // ============================================================
+    public static class RuleCatalog
+    {
+        public static readonly Dictionary<string, RuleDef> Rules = new(StringComparer.OrdinalIgnoreCase);
+
+        static RuleCatalog() { Build(); }
+
+        private static void A(RuleDef r) { if (!string.IsNullOrEmpty(r.Id)) Rules[r.Id] = r; }
+
+        private static void Build()
+        {
+            // ---------- HOST ----------
+            A(new RuleDef
+            {
+                Id = "HOST-001",
+                Title = "Operating system is out of vendor support",
+                Severity = Severity.High,
+                Category = "patching",
+                Cwe = "CWE-1104",
+                Owasp = "A06:2021",
+                Remediation = "Upgrade to a supported Windows Server release or purchase Extended Security Updates."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-002",
+                Title = "No recent Windows update installed",
+                Severity = Severity.Medium,
+                Category = "patching",
+                Cwe = "CWE-1104",
+                Owasp = "A06:2021",
+                Confidence = "medium",
+                Remediation = "Review the patch process; newest hotfix is older than 90 days."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-003",
+                Title = "SMBv1 server explicitly enabled",
+                Severity = Severity.High,
+                Category = "network",
+                Cwe = "CWE-477",
+                Owasp = "A06:2021",
+                Remediation = "Set-SmbServerConfiguration -EnableSMB1Protocol $false and remove the SMB1 feature."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-004",
+                Title = "Legacy SSL/TLS protocol enabled for inbound",
+                Severity = Severity.Medium,
+                Category = "crypto",
+                Cwe = "CWE-327",
+                Owasp = "A02:2021",
+                Confidence = "medium",
+                Remediation = "Disable SSL 3.0, TLS 1.0, TLS 1.1 in SCHANNEL and enable TLS 1.2/1.3."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-005",
+                Title = "RDP enabled without Network Level Authentication",
+                Severity = Severity.High,
+                Category = "access",
+                Cwe = "CWE-287",
+                Owasp = "A07:2021",
+                Remediation = "Require NLA (UserAuthentication=1) and restrict RDP to jump host / VPN."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-006",
+                Title = "User Account Control disabled",
+                Severity = Severity.Medium,
+                Category = "hardening",
+                Cwe = "CWE-250",
+                Owasp = "A05:2021",
+                Remediation = "Set EnableLUA=1 and reboot."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-007",
+                Title = "Defender real-time protection disabled by policy",
+                Severity = Severity.Medium,
+                Category = "hardening",
+                Cwe = "CWE-693",
+                Owasp = "A05:2021",
+                Confidence = "medium",
+                Remediation = "Re-enable real-time monitoring or document the replacement AV/EDR."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-008",
+                Title = "Automatic logon configured",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-522",
+                Owasp = "A07:2021",
+                Remediation = "Disable AutoAdminLogon and delete DefaultPassword from Winlogon."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-009",
+                Title = "Service path contains spaces and is not quoted",
+                Severity = Severity.Medium,
+                Category = "hardening",
+                Cwe = "CWE-428",
+                Owasp = "A05:2021",
+                Remediation = "Quote the ImagePath of the service and check write access on parent folders."
+            });
+            A(new RuleDef
+            {
+                Id = "HOST-010",
+                Title = "Installed .NET runtime is past end of support",
+                Severity = Severity.Medium,
+                Category = "patching",
+                Cwe = "CWE-1104",
+                Owasp = "A06:2021",
+                Remediation = "Move applications to a supported runtime and uninstall the EOL runtime."
+            });
+            A(new RuleDef { Id = "HOST-011", Title = "Certificate in machine store has expired", Severity = Severity.Medium, Category = "crypto", Cwe = "CWE-298", Owasp = "A02:2021", Remediation = "Renew or remove the certificate." });
+            A(new RuleDef { Id = "HOST-012", Title = "Certificate expires within 30 days", Severity = Severity.Low, Category = "crypto", Cwe = "CWE-298", Owasp = "A02:2021", Remediation = "Renew before expiry; add monitoring." });
+            A(new RuleDef { Id = "HOST-013", Title = "Weak certificate (SHA-1 or RSA < 2048)", Severity = Severity.Medium, Category = "crypto", Cwe = "CWE-326", Owasp = "A02:2021", Remediation = "Reissue with SHA-256 and RSA 2048+/ECDSA." });
+
+            // ---------- IIS ----------
+            A(new RuleDef { Id = "IIS-001", Title = "Site serves HTTP without HTTPS binding", Severity = Severity.Medium, Category = "crypto", Cwe = "CWE-319", Owasp = "A02:2021", Confidence = "medium", Remediation = "Add HTTPS binding and redirect HTTP." });
+            A(new RuleDef { Id = "IIS-002", Title = "Application pool runs as LocalSystem or admin", Severity = Severity.High, Category = "access", Cwe = "CWE-250", Owasp = "A05:2021", Remediation = "Use ApplicationPoolIdentity or a dedicated least-privilege (g)MSA." });
+            A(new RuleDef { Id = "IIS-003", Title = "Basic auth on a site without HTTPS", Severity = Severity.High, Category = "auth", Cwe = "CWE-523", Owasp = "A07:2021", Remediation = "Disable Basic auth or serve only over HTTPS." });
+            A(new RuleDef { Id = "IIS-004", Title = "App pool uses CLR v2.0", Severity = Severity.Low, Category = "patching", Cwe = "CWE-1104", Owasp = "A06:2021", Remediation = "Migrate to .NET Framework 4.8 or modern .NET." });
+            A(new RuleDef { Id = "IIS-005", Title = "Site request logging disabled", Severity = Severity.Medium, Category = "logging", Cwe = "CWE-778", Owasp = "A09:2021", Remediation = "Enable W3C logging and ship off the server." });
+            A(new RuleDef { Id = "IIS-006", Title = "HTTPS site without HSTS header", Severity = Severity.Low, Category = "crypto", Cwe = "CWE-319", Owasp = "A05:2021", Confidence = "low", Remediation = "Add Strict-Transport-Security header." });
+            A(new RuleDef { Id = "IIS-007", Title = "App pool env var contains secret-like variable", Severity = Severity.Medium, Category = "secrets", Cwe = "CWE-798", Owasp = "A07:2021", Remediation = "Use a secret store, not pool env vars." });
+            A(new RuleDef { Id = "IIS-008", Title = "Anonymous + auth both enabled on same site", Severity = Severity.Low, Category = "auth", Cwe = "CWE-287", Owasp = "A07:2021", Confidence = "low", Remediation = "Check authorization rules on protected paths." });
+
+            // ---------- FIREWALL ----------
+            A(new RuleDef { Id = "FW-001", Title = "Firewall profile is disabled", Severity = Severity.High, Category = "network", Cwe = "CWE-1188", Owasp = "A05:2021", Confidence = "medium", Remediation = "Enable the profile unless an equivalent firewall is documented." });
+            A(new RuleDef { Id = "FW-002", Title = "Inbound rule allows all ports from any address", Severity = Severity.High, Category = "network", Cwe = "CWE-284", Owasp = "A01:2021", Remediation = "Delete the rule; create rules per port/program." });
+            A(new RuleDef { Id = "FW-003", Title = "Sensitive port allowed from any remote address", Severity = Severity.High, Category = "network", Cwe = "CWE-284", Owasp = "A01:2021", Remediation = "Restrict RemoteAddress to jump hosts / VPN ranges." });
+            A(new RuleDef { Id = "FW-004", Title = "Firewall default inbound action is Allow", Severity = Severity.High, Category = "network", Cwe = "CWE-1188", Owasp = "A05:2021", Remediation = "Set default inbound to Block and allow only required ports." });
+
+            // ---------- NETWORK ----------
+            A(new RuleDef { Id = "NET-001", Title = "Legacy clear-text service is listening", Severity = Severity.Medium, Category = "network", Cwe = "CWE-319", Owasp = "A02:2021", Remediation = "Disable or replace with encrypted equivalent." });
+            A(new RuleDef { Id = "NET-002", Title = "Database/cache port listening on all interfaces", Severity = Severity.High, Category = "network", Cwe = "CWE-284", Owasp = "A01:2021", Confidence = "medium", Remediation = "Bind internal interface or restrict firewall scope." });
+
+            // ---------- APP LIB ----------
+            A(new RuleDef { Id = "LIB-002", Title = "App targets EOL .NET version", Severity = Severity.Medium, Category = "dependencies", Cwe = "CWE-1104", Owasp = "A06:2021", Remediation = "Retarget to a supported .NET LTS." });
+            A(new RuleDef { Id = "LIB-003", Title = "App targets old .NET Framework", Severity = Severity.Low, Category = "dependencies", Cwe = "CWE-1104", Owasp = "A06:2021", Remediation = "Retarget to .NET Framework 4.8 or migrate to modern .NET." });
+
+            // ---------- SECRETS (text-regex) ----------
+            A(new RuleDef
+            {
+                Id = "SEC-006",
+                Title = "Cloud/SaaS credential in file",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-798",
+                Owasp = "A07:2021",
+                Kind = "text-regex",
+                Files = new[] { "*.config", "*.json", "*.js", ".env", "*.env", "*.ini", "*.yml", "*.yaml", "*.xml", "*.ps1", "*.cmd", "*.bat", "*.txt", "*.properties" },
+                MaxFileKb = 3072,
+                Pattern = @"(?<secret>AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_live_[0-9A-Za-z]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20})",
+                SecretGroup = "secret",
+                Remediation = "Revoke and rotate the credential; remove from source control history."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-007",
+                Title = "Private key material in file",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-321",
+                Owasp = "A02:2021",
+                Kind = "text-regex",
+                Files = new[] { "*.config", "*.json", "*.txt", "*.pem", "*.key", "*.xml", "*.js", "*.ps1", "*.crt", "*.cer" },
+                MaxFileKb = 512,
+                Pattern = @"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
+                Secret = true,
+                Remediation = "Move keys to certificate store / HSM / Key Vault and reissue."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-008",
+                Title = "JWT literal in file",
+                Severity = Severity.Medium,
+                Category = "secrets",
+                Cwe = "CWE-798",
+                Owasp = "A07:2021",
+                Kind = "text-regex",
+                Files = new[] { "*.config", "*.json", ".env", "*.env", "*.ps1", "*.txt" },
+                MaxFileKb = 512,
+                Pattern = @"(?<secret>eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+                SecretGroup = "secret",
+                Remediation = "Remove tokens; revoke and use short-lived at runtime."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-009",
+                Title = "Storage/ServiceBus key in file",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-798",
+                Owasp = "A02:2021",
+                Kind = "text-regex",
+                Files = new[] { "*.config", "*.json", ".env", "*.env", "*.ps1", "*.yml", "*.yaml" },
+                MaxFileKb = 1024,
+                Pattern = @"(?i)(?:AccountKey|SharedAccessKey)\s*=\s*(?<secret>[A-Za-z0-9+/]{30,}={0,2})",
+                SecretGroup = "secret",
+                Remediation = "Use managed identity / RBAC; regenerate key."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-010",
+                Title = "SAS token / signed URL in file",
+                Severity = Severity.Medium,
+                Category = "secrets",
+                Cwe = "CWE-522",
+                Owasp = "A02:2021",
+                Kind = "text-regex",
+                Files = new[] { "*.config", "*.json", "*.js", ".env", "*.env", "*.yml" },
+                MaxFileKb = 2048,
+                Pattern = @"(?i)[?&]sig=(?<secret>[A-Za-z0-9%+/=]{20,})",
+                SecretGroup = "secret",
+                Remediation = "Issue short-lived SAS at runtime, not persisted in files."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-011",
+                Title = "URL with embedded credentials",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-522",
+                Owasp = "A07:2021",
+                Kind = "text-regex",
+                Files = new[] { "*.config", "appsettings*.json", ".env", "*.env", "*.yml", "*.yaml", "*.xml" },
+                MaxFileKb = 1024,
+                Pattern = @"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@""']+:(?<secret>[^/\s@""']+)@[A-Za-z0-9.-]+",
+                SecretGroup = "secret",
+                Remediation = "Do not embed credentials in URLs."
+            });
+
+            // ---------- JSON-KEY RULES ----------
+            A(new RuleDef
+            {
+                Id = "SEC-001",
+                Title = "Hard-coded secret in JSON config",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-798",
+                Owasp = "A07:2021",
+                Kind = "json-key",
+                Files = new[] { "appsettings*.json", "*.settings.json", "secrets*.json", "config*.json", "launchSettings.json", "local.settings.json", "serilog*.json" },
+                KeyPattern = @"(?i)(^|:)[A-Za-z0-9_-]*(password|passwd|pwd|secret|apikey|api[_-]?key|accesskey|access[_-]?token|auth[_-]?token|privatekey|private[_-]?key|signingkey|signing[_-]?key|sas[_-]?token|client[_-]?secret|bearer)[A-Za-z0-9_-]*$",
+                ExcludeKeyPattern = @"(?i)(url|uri|name|type|header|path|claim|policy|required|length|minutes|seconds|expir|scheme|policyname|enabled|hash(ed)?algorithm|format|provider|source|location|file|store)$",
+                Secret = true,
+                Remediation = "Move value to env var / Key Vault / dotnet user-secrets; rotate."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-003",
+                Title = "Plaintext password in JSON connection string",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-256",
+                Owasp = "A02:2021",
+                Kind = "json-key",
+                Files = new[] { "appsettings*.json", "*.settings.json", "config*.json", "local.settings.json" },
+                KeyPattern = ".*",
+                ValuePattern = @"(?i)(?:^|;)\s*(?:password|pwd)\s*=\s*(?<secret>[^;]+)",
+                SecretGroup = "secret",
+                Remediation = "Use Integrated Security / managed identity or secret store; rotate password."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-014",
+                Title = "SQL connection without encryption or TrustServerCertificate",
+                Severity = Severity.Medium,
+                Category = "crypto",
+                Cwe = "CWE-319",
+                Owasp = "A02:2021",
+                Kind = "json-key",
+                Files = new[] { "appsettings*.json", "config*.json" },
+                KeyPattern = ".*",
+                ValuePattern = @"(?i)(?:encrypt\s*=\s*(?:false|no)\b|trustservercertificate\s*=\s*(?:true|yes)\b)",
+                Remediation = "Set Encrypt=True and use CA-signed certificate; disable TrustServerCertificate."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-012",
+                Title = "DetailedErrors enabled",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-209",
+                Owasp = "A05:2021",
+                Kind = "json-key",
+                Files = new[] { "appsettings*.json" },
+                KeyPattern = @"(?i)(^|:)DetailedErrors$",
+                ValuePattern = @"(?i)^true$",
+                Remediation = "Set DetailedErrors to false."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-013",
+                Title = "AllowedHosts: *",
+                Severity = Severity.Low,
+                Category = "config",
+                Cwe = "CWE-644",
+                Owasp = "A05:2021",
+                Kind = "json-key",
+                Files = new[] { "appsettings.json", "appsettings.Production.json", "appsettings.Staging.json" },
+                KeyPattern = @"(?i)^AllowedHosts$",
+                ValuePattern = @"^\*$",
+                Remediation = "List real host names."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-014",
+                Title = "Verbose logging as default level",
+                Severity = Severity.Low,
+                Category = "logging",
+                Cwe = "CWE-532",
+                Owasp = "A09:2021",
+                Kind = "json-key",
+                Files = new[] { "appsettings.json", "appsettings.Production.json", "appsettings.Staging.json" },
+                KeyPattern = @"(?i)(^|:)LogLevel:Default$",
+                ValuePattern = @"(?i)^(Trace|Debug)$",
+                Remediation = "Use Information or Warning in production."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-015",
+                Title = "JWT / token validation switched off",
+                Severity = Severity.High,
+                Category = "auth",
+                Cwe = "CWE-345",
+                Owasp = "A07:2021",
+                Kind = "json-key",
+                Files = new[] { "appsettings*.json" },
+                KeyPattern = @"(?i)(^|:)(ValidateIssuer|ValidateAudience|ValidateLifetime|ValidateIssuerSigningKey|RequireSignedTokens|RequireExpirationTime|RequireHttpsMetadata)$",
+                ValuePattern = @"(?i)^false$",
+                Remediation = "Enable issuer, audience, lifetime, signature validation."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-016",
+                Title = "Kestrel/URLs endpoint without TLS on non-loopback",
+                Severity = Severity.Low,
+                Category = "crypto",
+                Cwe = "CWE-319",
+                Owasp = "A02:2021",
+                Kind = "json-key",
+                Files = new[] { "appsettings*.json" },
+                KeyPattern = @"(?i)(Kestrel:Endpoints:[^:]+:Url|(^|:)Urls)$",
+                ValuePattern = @"(?i)http://(?!(localhost|127\.0\.0\.1|\[::1\]))",
+                Confidence = "medium",
+                Remediation = "Terminate TLS in Kestrel or reverse proxy; bind plain HTTP only on loopback."
+            });
+
+            // ---------- XML-XPATH RULES ----------
+            A(new RuleDef
+            {
+                Id = "SEC-002",
+                Title = "Plaintext password in XML connection string",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-256",
+                Owasp = "A02:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config", "app.config", "*.exe.config", "connectionstrings*.config", "*.dll.config", "machine.config" },
+                XPath = "//connectionStrings/add/@connectionString | //*[@connectionString]/@connectionString",
+                ValuePattern = @"(?i)(?:^|;)\s*(?:password|pwd)\s*=\s*(?<secret>[^;]+)",
+                SecretGroup = "secret",
+                Remediation = "Use Integrated Security / managed identity; or aspnet_regiis -pef; rotate password."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-005",
+                Title = "Password attribute stored in configuration",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-259",
+                Owasp = "A07:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config", "app.config", "*.exe.config", "*.dll.config", "nlog.config", "log4net.config", "*.config" },
+                XPath = "//@*[translate(local-name(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='password' or translate(local-name(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='pwd' or translate(local-name(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='passwd']",
+                Secret = true,
+                Remediation = "Remove clear-text passwords; use protected sections or secret store."
+            });
+            A(new RuleDef
+            {
+                Id = "SEC-016",
+                Title = "Hard-coded ASP.NET machineKey",
+                Severity = Severity.High,
+                Category = "secrets",
+                Cwe = "CWE-321",
+                Owasp = "A02:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config", "machine.config" },
+                XPath = "//machineKey[(@validationKey and not(contains(@validationKey,'AutoGenerate'))) or (@decryptionKey and not(contains(@decryptionKey,'AutoGenerate')))]",
+                Secret = true,
+                Remediation = "Rotate key; use per-server keys; keep out of source control."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-001",
+                Title = "ASP.NET debug=true",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-489",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config" },
+                XPath = "//compilation[@debug='true']",
+                Remediation = "Set debug=\"false\" in production."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-002",
+                Title = "customErrors mode=Off",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-209",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config" },
+                XPath = "//customErrors[@mode='Off']",
+                Remediation = "Use RemoteOnly or On with generic error page."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-003",
+                Title = "IIS detailed errors for remote clients",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-209",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config", "applicationHost.config" },
+                XPath = "//httpErrors[@errorMode='Detailed']",
+                Remediation = "Use DetailedLocalOnly or Custom."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-004",
+                Title = "ASP.NET tracing enabled",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-215",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config" },
+                XPath = "//trace[@enabled='true']",
+                Remediation = "Disable tracing or restrict to localOnly."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-005",
+                Title = "Cookies/forms over HTTP or readable by script",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-614",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config" },
+                XPath = "//httpCookies[@requireSSL='false' or @httpOnlyCookies='false'] | //forms[@requireSSL='false'] | //forms[@cookieless='UseUri']",
+                Remediation = "Set requireSSL=\"true\" and httpOnlyCookies=\"true\"."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-006",
+                Title = "ViewState MAC or request validation disabled",
+                Severity = Severity.High,
+                Category = "config",
+                Cwe = "CWE-345",
+                Owasp = "A08:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config" },
+                XPath = "//pages[@enableViewStateMac='false'] | //pages[@validateRequest='false'] | //httpRuntime[@requestValidationMode='2.0'] | //pages[@viewStateEncryptionMode='Never']",
+                Remediation = "Re-enable ViewState MAC and request validation."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-007",
+                Title = "Directory browsing enabled",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-548",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config", "applicationHost.config" },
+                XPath = "//directoryBrowse[@enabled='true']",
+                Remediation = "Disable directoryBrowse."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-008",
+                Title = "CORS allows any origin",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-942",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config", "applicationHost.config" },
+                XPath = "//customHeaders/add[translate(@name,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='access-control-allow-origin' and @value='*']",
+                Remediation = "Restrict to specific origins."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-009",
+                Title = "ASP.NET version header enabled",
+                Severity = Severity.Low,
+                Category = "config",
+                Cwe = "CWE-200",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config" },
+                XPath = "//httpRuntime[@enableVersionHeader='true']",
+                Remediation = "Set enableVersionHeader=\"false\"."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-011",
+                Title = "ASPNETCORE_ENVIRONMENT=Development",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-489",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config", "applicationHost.config" },
+                XPath = "//environmentVariable[@name='ASPNETCORE_ENVIRONMENT' and translate(@value,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='development'] | //environmentVariable[@name='DOTNET_ENVIRONMENT' and translate(@value,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='development']",
+                Remediation = "Run with ASPNETCORE_ENVIRONMENT=Production."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-018",
+                Title = "WCF returns exception details to clients",
+                Severity = Severity.Medium,
+                Category = "config",
+                Cwe = "CWE-209",
+                Owasp = "A05:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config", "app.config", "*.exe.config" },
+                XPath = "//serviceDebug[@includeExceptionDetailInFaults='true']",
+                Remediation = "Set includeExceptionDetailInFaults=\"false\"."
+            });
+            A(new RuleDef
+            {
+                Id = "CFG-021",
+                Title = "Forms auth without protection / plaintext credentials",
+                Severity = Severity.Medium,
+                Category = "auth",
+                Cwe = "CWE-256",
+                Owasp = "A07:2021",
+                Kind = "xml-xpath",
+                Files = new[] { "web.config" },
+                XPath = "//forms[@protection='None'] | //forms/credentials[@passwordFormat='Clear']",
+                Remediation = "Use protection=\"All\" and real identity store."
+            });
+
+            // ---------- FILE-EXISTS RULES ----------
+            A(new RuleDef
+            {
+                Id = "EXP-001",
+                Title = "VCS metadata in web root",
+                Severity = Severity.High,
+                Category = "exposure",
+                Cwe = "CWE-538",
+                Owasp = "A05:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { ".git", ".svn", ".hg" },
+                Directories = true,
+                Remediation = "Remove VCS folders; deploy build output only."
+            });
+            A(new RuleDef
+            {
+                Id = "EXP-002",
+                Title = ".env inside web root",
+                Severity = Severity.High,
+                Category = "exposure",
+                Cwe = "CWE-538",
+                Owasp = "A05:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { ".env", ".env.*", "*.env" },
+                Remediation = "Remove file and rotate every secret."
+            });
+            A(new RuleDef
+            {
+                Id = "EXP-003",
+                Title = "Backup/archive/dump in web root",
+                Severity = Severity.Medium,
+                Category = "exposure",
+                Cwe = "CWE-530",
+                Owasp = "A05:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { "*.bak", "*.old", "*.orig", "*.backup", "*.zip", "*.rar", "*.7z", "*.tar", "*.gz", "*.sql", "*.sqlite", "*.mdf", "*.ldf", "*.config.*", "*~" },
+                Remediation = "Delete or move outside web root."
+            });
+            A(new RuleDef
+            {
+                Id = "EXP-004",
+                Title = "Cert/private key in web root",
+                Severity = Severity.High,
+                Category = "exposure",
+                Cwe = "CWE-321",
+                Owasp = "A02:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { "*.pfx", "*.p12", "*.key", "id_rsa", "id_dsa", "id_ed25519", "*.ppk", "*.jks", "*.snk" },
+                Remediation = "Move keys to cert store / Key Vault and reissue."
+            });
+            A(new RuleDef
+            {
+                Id = "EXP-005",
+                Title = "Source maps deployed",
+                Severity = Severity.Low,
+                Category = "exposure",
+                Cwe = "CWE-540",
+                Owasp = "A05:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { "*.js.map", "*.css.map" },
+                Remediation = "Do not publish source maps to production."
+            });
+            A(new RuleDef
+            {
+                Id = "EXP-006",
+                Title = "PDB symbols deployed",
+                Severity = Severity.Low,
+                Category = "exposure",
+                Cwe = "CWE-215",
+                Owasp = "A05:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { "*.pdb" },
+                Remediation = "Exclude .pdb from production publish."
+            });
+            A(new RuleDef
+            {
+                Id = "EXP-007",
+                Title = "Development artefacts in web root",
+                Severity = Severity.Low,
+                Category = "exposure",
+                Cwe = "CWE-489",
+                Owasp = "A05:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { "launchSettings.json", "appsettings.Development.json", "*.csproj", "*.sln", "*.cs", "*.vb", "Dockerfile", "*.user" },
+                Remediation = "Publish only build output."
+            });
+            A(new RuleDef
+            {
+                Id = "EXP-008",
+                Title = "Log files inside web root",
+                Severity = Severity.Medium,
+                Category = "exposure",
+                Cwe = "CWE-532",
+                Owasp = "A09:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { "*.log", "*.log.*" },
+                Remediation = "Write logs outside web root."
+            });
+            A(new RuleDef
+            {
+                Id = "EXP-010",
+                Title = "Installer/diagnostic page in web root",
+                Severity = Severity.Low,
+                Category = "exposure",
+                Cwe = "CWE-489",
+                Owasp = "A05:2021",
+                Kind = "file-exists",
+                Scope = "web",
+                Paths = new[] { "phpinfo.php", "info.php", "test.aspx", "test.asp", "debug.aspx", "trace.axd", "elmah.axd", "install.aspx", "setup.aspx" },
+                Remediation = "Remove diagnostic and installer pages."
+            });
+        }
+    }
+
+    // ============================================================
+    // RULE ENGINE (text-regex, json-key, xml-xpath, file-exists)
+    // ============================================================
+    public static class RuleEngine
+    {
+        private static readonly Dictionary<string, Regex> _rx = new();
+        private static readonly TimeSpan RxTimeout = TimeSpan.FromSeconds(2);
+        private const int MaxHitsPerRulePerFile = 20;
+
+        private static Regex? R(string? pattern)
+        {
+            if (string.IsNullOrEmpty(pattern)) return null;
+            if (!_rx.TryGetValue(pattern, out var rx))
+                _rx[pattern] = rx = new Regex(pattern, RegexOptions.Compiled | RegexOptions.CultureInvariant, RxTimeout);
+            return rx;
+        }
+
+        private sealed class FileCache { public string? Text; public List<JsonLeaf>? Json; public XDocument? Xml; public bool XmlLoaded; }
+        private static readonly Dictionary<string, FileCache> _cache = new(StringComparer.OrdinalIgnoreCase);
+        private static FileCache C(string p) => _cache.TryGetValue(p, out var c) ? c : _cache[p] = new FileCache();
+
+        public static void RunTextRule(RuleDef rule, string fullPath, string relName, string target)
+        {
+            var rx = R(rule.Pattern); var ex = R(rule.ExcludePattern);
+            if (rx == null) return;
+            var c = C(fullPath);
+            c.Text ??= File.ReadAllText(fullPath);
+            if (c.Text.Length > (rule.MaxFileKb ?? 5120) * 1024) return;
+            int hits = 0, lineNo = 0;
+            foreach (var raw in c.Text.Split('\n'))
+            {
+                lineNo++;
+                if (raw.Length > 20_000) continue;
+                var m = rx.Match(raw);
+                if (!m.Success) continue;
+                if (ex != null && ex.IsMatch(raw)) continue;
+                if (rule.SecretGroup != null && Redactor.IsPlaceholder(m.Groups[rule.SecretGroup].Value)) continue;
+                if (rule.Secret && Redactor.IsPlaceholder(m.Value)) continue;
+                var ev = rule.SecretGroup != null ? Redactor.ReplaceSecretGroup(raw, rx, rule.SecretGroup) : (rule.Secret ? Redactor.Mask(raw) : raw);
+                State.Emit(rule, target, ev, fullPath, lineNo);
+                if (++hits >= MaxHitsPerRulePerFile) break;
+            }
+        }
+
+        public static void RunJsonRule(RuleDef rule, string fullPath, string target)
+        {
+            var keyRx = R(rule.KeyPattern ?? ".*"); var exKey = R(rule.ExcludeKeyPattern); var valRx = R(rule.ValuePattern);
+            var c = C(fullPath);
+            if (c.Json == null)
+            {
+                if (c.Text == null) { try { c.Text = File.ReadAllText(fullPath); } catch { return; } }
+                if (c.Text.Length > (rule.MaxFileKb ?? 5120) * 1024) return;
+                c.Json = ConfigParsers.FlattenJson(c.Text);
+            }
+            int hits = 0;
+            foreach (var leaf in c.Json)
+            {
+                if (!keyRx!.IsMatch(leaf.Path)) continue;
+                if (exKey != null && exKey.IsMatch(leaf.Path)) continue;
+                if (string.IsNullOrWhiteSpace(leaf.Value) || leaf.Value == "null") continue;
+                string shown = leaf.Value;
+                if (valRx != null)
+                {
+                    var m = valRx.Match(leaf.Value);
+                    if (!m.Success) continue;
+                    if (rule.SecretGroup != null)
+                    {
+                        if (Redactor.IsPlaceholder(m.Groups[rule.SecretGroup].Value)) continue;
+                        shown = Redactor.ReplaceSecretGroup(leaf.Value, valRx, rule.SecretGroup);
+                    }
+                }
+                if (rule.Secret) { if (Redactor.IsPlaceholder(leaf.Value)) continue; shown = Redactor.Mask(leaf.Value); }
+                State.Emit(rule, target, $"{leaf.Path} = {shown}", fullPath, leaf.Line);
+                if (++hits >= MaxHitsPerRulePerFile) break;
+            }
+        }
+
+        public static void RunXmlRule(RuleDef rule, string fullPath, string target)
+        {
+            if (string.IsNullOrEmpty(rule.XPath)) return;
+            var valRx = R(rule.ValuePattern); var ctxRx = R(rule.ContextPattern);
+            var c = C(fullPath);
+            if (!c.XmlLoaded)
+            {
+                if (c.Text == null) { try { c.Text = File.ReadAllText(fullPath); } catch { } }
+                if (c.Text == null || c.Text.Length > (rule.MaxFileKb ?? 5120) * 1024) { c.XmlLoaded = true; return; }
+                c.Xml = ConfigParsers.LoadXml(c.Text); c.XmlLoaded = true;
+            }
+            if (c.Xml == null) return;
+            IEnumerable<object> nodes;
+            try { nodes = ((IEnumerable<object>)c.Xml.XPathEvaluate(rule.XPath)).ToList(); }
+            catch (XPathException) { return; }
+            catch (InvalidCastException) { return; }
+            int hits = 0;
+            foreach (var n in nodes)
+            {
+                XElement? owner = n switch { XAttribute a => a.Parent, XElement e => e, _ => null };
+                if (owner == null) continue;
+                var attr = n as XAttribute;
+                var value = attr?.Value ?? ((XElement)n).Value.Trim();
+                if (ctxRx != null && !ctxRx.IsMatch(XmlTools.StartTag(owner, false))) continue;
+                string? maskedValue = null;
+                if (valRx != null)
+                {
+                    var m = valRx.Match(value);
+                    if (!m.Success) continue;
+                    if (rule.SecretGroup != null)
+                    {
+                        if (Redactor.IsPlaceholder(m.Groups[rule.SecretGroup].Value)) continue;
+                        maskedValue = Redactor.ReplaceSecretGroup(value, valRx, rule.SecretGroup);
+                    }
+                }
+                if (rule.Secret && Redactor.IsPlaceholder(value)) continue;
+                string evidence = XmlTools.StartTag(owner, false, attr?.Name.LocalName, rule.Secret ? Redactor.Mask(value) : maskedValue);
+                int line = (n as IXmlLineInfo)?.HasLineInfo() == true ? ((IXmlLineInfo)n).LineNumber : (owner as IXmlLineInfo)?.LineNumber ?? 0;
+                State.Emit(rule, target, evidence, fullPath, line == 0 ? null : line);
+                if (++hits >= MaxHitsPerRulePerFile) break;
+            }
+        }
+
+        public static void RunFileExists(RuleDef rule, string root, IEnumerable<string> files, IEnumerable<string> dirs, string target)
+        {
+            if (rule.Paths == null || rule.Paths.Length == 0) return;
+            var found = new List<string>();
+            if (rule.Directories)
+            {
+                foreach (var d in dirs)
+                {
+                    var name = d[(d.LastIndexOf('/') + 1)..];
+                    if (Glob.IsMatchAny(name, rule.Paths) || Glob.IsMatchAny(d, rule.Paths)) found.Add(d);
+                }
+            }
+            else
+            {
+                foreach (var f in files)
+                {
+                    var name = Path.GetFileName(f);
+                    if (Glob.IsMatchAny(name, rule.Paths) || Glob.IsMatchAny(f, rule.Paths)) found.Add(f);
+                }
+            }
+            if (found.Count == 0) return;
+            var list = string.Join("; ", found.Take(8)) + (found.Count > 8 ? $"; … (+{found.Count - 8})" : "");
+            State.Emit(rule, target, $"{found.Count} item(s): {list}", Path.Combine(root, found[0].Replace('/', Path.DirectorySeparatorChar)));
+        }
+
+        public static void ClearCache() => _cache.Clear();
+    }
+
+    // ============================================================
+    // HOST COLLECTOR
+    // ============================================================
+    [SupportedOSPlatform("windows")]
+    public static class HostCollector
+    {
+        private const string NtCv = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+        public static void Collect()
+        {
+            Guard(() => State.Host.Os = ReadOs());
+            Guard(() => ReadDotNet(State.Host));
+            Guard(() => ReadHotfixes(State.Host));
+            Guard(() => ReadServices(State.Host));
+            Guard(() => ReadCertificates(State.Host));
+            Guard(() => ReadSecurity(State.Host));
+        }
+
+        public static bool IsAdmin()
+        {
+            try { using var id = WindowsIdentity.GetCurrent(); return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); }
+            catch { return false; }
+        }
+
+        private static OsInfo ReadOs() => new()
+        {
+            Caption = Reg.GetString(NtCv, "ProductName") ?? RuntimeInformation.OSDescription,
+            Version = Environment.OSVersion.Version.ToString(),
+            Build = int.TryParse(Reg.GetString(NtCv, "CurrentBuildNumber") ?? Reg.GetString(NtCv, "CurrentBuild"), out var b) ? b : Environment.OSVersion.Version.Build,
+            Ubr = Reg.GetInt(NtCv, "UBR") ?? 0,
+            DisplayVersion = Reg.GetString(NtCv, "DisplayVersion") ?? Reg.GetString(NtCv, "ReleaseId"),
+            Edition = Reg.GetString(NtCv, "EditionID"),
+            Arch = RuntimeInformation.OSArchitecture.ToString(),
+            LastBootUtc = DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64),
+        };
+
+        private static void ReadDotNet(HostInfo h)
+        {
+            foreach (var root in new[] { Environment.GetEnvironmentVariable("ProgramFiles"), Environment.GetEnvironmentVariable("ProgramFiles(x86)") })
+            {
+                if (root == null) continue;
+                var dn = Path.Combine(root, "dotnet");
+                foreach (var shared in new[] { "Microsoft.NETCore.App", "Microsoft.AspNetCore.App", "Microsoft.WindowsDesktop.App" })
+                {
+                    var dir = Path.Combine(dn, "shared", shared);
+                    if (Directory.Exists(dir))
+                        foreach (var v in Directory.GetDirectories(dir))
+                            h.DotNetRuntimes.Add(new DotNetRuntimeRow { Name = shared, Version = Path.GetFileName(v), Path = v });
+                }
+            }
+            var rel = Reg.GetInt(@"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full", "Release");
+            h.DotNetFrameworkRelease = rel;
+            h.DotNetFrameworkVersion = rel switch
+            {
+                >= 533320 => "4.8.1",
+                >= 528040 => "4.8",
+                >= 461808 => "4.7.2",
+                >= 461308 => "4.7.1",
+                >= 460798 => "4.7",
+                >= 394802 => "4.6.2",
+                >= 394254 => "4.6.1",
+                >= 393295 => "4.6",
+                >= 379893 => "4.5.2",
+                >= 378675 => "4.5.1",
+                >= 378389 => "4.5",
+                _ => null,
+            };
+        }
+
+        private static void ReadHotfixes(HostInfo h)
+        {
+            try
+            {
+                using var s = new ManagementObjectSearcher("SELECT HotFixID, Description, InstalledOn FROM Win32_QuickFixEngineering");
+                foreach (ManagementObject o in s.Get())
+                {
+                    DateTime? when = null;
+                    var raw = o["InstalledOn"]?.ToString();
+                    if (raw != null && DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var d)) when = d;
+                    h.Hotfixes.Add(new HotfixRow { Id = o["HotFixID"]?.ToString() ?? "", Description = o["Description"]?.ToString(), InstalledOn = when });
+                }
+                h.Hotfixes = h.Hotfixes.OrderByDescending(x => x.InstalledOn).ToList();
+            }
+            catch { }
+        }
+
+        private static void ReadServices(HostInfo h)
+        {
+            var win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            using var s = new ManagementObjectSearcher("SELECT Name, DisplayName, State, StartMode, StartName, PathName FROM Win32_Service");
+            foreach (ManagementObject o in s.Get())
+            {
+                var path = o["PathName"]?.ToString();
+                h.Services.Add(new ServiceInfo2
+                {
+                    Name = o["Name"]?.ToString() ?? "",
+                    DisplayName = o["DisplayName"]?.ToString() ?? "",
+                    State = o["State"]?.ToString() ?? "",
+                    StartMode = o["StartMode"]?.ToString() ?? "",
+                    Account = o["StartName"]?.ToString() ?? "",
+                    Path = path ?? "",
+                    IsWindowsComponent = path != null && path.Contains(win, StringComparison.OrdinalIgnoreCase),
+                });
+            }
+            h.Services = h.Services.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        private static void ReadCertificates(HostInfo h)
+        {
+            foreach (var storeName in new[] { "My", "WebHosting" })
+            {
+                using var store = new X509Store(storeName, StoreLocation.LocalMachine);
+                try { store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly); } catch { continue; }
+                foreach (var c in store.Certificates)
+                {
+                    h.Certificates.Add(new CertRow
+                    {
+                        Store = storeName,
+                        Subject = c.Subject,
+                        Issuer = c.Issuer,
+                        Thumbprint = c.Thumbprint,
+                        NotBefore = c.NotBefore.ToUniversalTime(),
+                        NotAfter = c.NotAfter.ToUniversalTime(),
+                        SignatureAlgorithm = c.SignatureAlgorithm.FriendlyName ?? c.SignatureAlgorithm.Value ?? "",
+                        KeyAlgorithm = c.PublicKey.Oid.FriendlyName ?? "",
+                        KeySize = SafeKeySize(c),
+                        HasPrivateKey = c.HasPrivateKey,
+                        DnsNames = c.Extensions.OfType<X509SubjectAlternativeNameExtension>().SelectMany(e => e.EnumerateDnsNames()).ToList(),
+                    });
+                }
+            }
+        }
+
+        private static int SafeKeySize(X509Certificate2 c)
+        {
+            try { return c.GetRSAPublicKey()?.KeySize ?? c.GetECDsaPublicKey()?.KeySize ?? c.GetDSAPublicKey()?.KeySize ?? 0; }
+            catch { return 0; }
+        }
+
+        private static void ReadSecurity(HostInfo h)
+        {
+            var s = h.Security;
+            s.Smb1Explicit = Reg.GetInt(@"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "SMB1");
+            foreach (var proto in new[] { "SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2" })
+            {
+                var p = $@"SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\{proto}\Server";
+                var en = Reg.GetInt(p, "Enabled");
+                var dd = Reg.GetInt(p, "DisabledByDefault");
+                bool defaultOn = proto switch { "TLS 1.0" or "TLS 1.1" => h.Os.Build < 20348, "SSL 3.0" => h.Os.Build < 14393, _ => true };
+                s.Tls.Add(new TlsState
+                {
+                    Protocol = proto,
+                    Enabled = en,
+                    DisabledByDefault = dd,
+                    EffectivelyEnabled = en.HasValue ? en != 0 : (dd == 1 ? false : defaultOn),
+                });
+            }
+            var ts = @"SYSTEM\CurrentControlSet\Control\Terminal Server";
+            var deny = Reg.GetInt(ts, "fDenyTSConnections");
+            s.RdpEnabled = deny.HasValue ? deny == 0 : null;
+            s.RdpNla = Reg.GetInt($@"{ts}\WinStations\RDP-Tcp", "UserAuthentication") is int nla ? nla == 1 : null;
+            s.RdpPort = Reg.GetInt($@"{ts}\WinStations\RDP-Tcp", "PortNumber");
+            var uac = Reg.GetInt(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA");
+            s.UacEnabled = uac.HasValue ? uac != 0 : null;
+            var rtp = Reg.GetInt(@"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring");
+            var das = Reg.GetInt(@"SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware");
+            s.DefenderRealtimeDisabledByPolicy = (rtp == 1 || das == 1) ? true : null;
+            var wl = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+            s.AutoAdminLogon = Reg.GetString(wl, "AutoAdminLogon") == "1";
+            s.DefaultPasswordPresent = Reg.ValueNames(wl).Contains("DefaultPassword", StringComparer.OrdinalIgnoreCase);
+        }
+
+        private static void Guard(Action a) { try { a(); } catch { } }
+    }
+
+    public static class Reg
+    {
+        public static RegistryKey? Open(string path, bool wow32 = false)
+        {
+            try { using var hk = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, wow32 ? RegistryView.Registry32 : RegistryView.Registry64); return hk.OpenSubKey(path, false); }
+            catch { return null; }
+        }
+        public static object? Get(string path, string name, bool wow32 = false) { using var k = Open(path, wow32); try { return k?.GetValue(name); } catch { return null; } }
+        public static string? GetString(string path, string name, bool wow32 = false) => Get(path, name, wow32)?.ToString();
+        public static int? GetInt(string path, string name, bool wow32 = false) => Get(path, name, wow32) switch { int i => i, long l => (int)l, string s when int.TryParse(s, out var r) => r, _ => null };
+        public static string[] SubKeyNames(string path, bool wow32 = false) { using var k = Open(path, wow32); try { return k?.GetSubKeyNames() ?? Array.Empty<string>(); } catch { return Array.Empty<string>(); } }
+        public static string[] ValueNames(string path, bool wow32 = false) { using var k = Open(path, wow32); try { return k?.GetValueNames() ?? Array.Empty<string>(); } catch { return Array.Empty<string>(); } }
+    }
+
+    // ============================================================
+    // IIS COLLECTOR
+    // ============================================================
+    [SupportedOSPlatform("windows")]
+    public static class IisCollector
+    {
+        public static void Collect()
+        {
+            var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "inetsrv", "config", "applicationHost.config");
+            if (!File.Exists(path)) { State.Iis.Installed = false; return; }
+            string text;
+            try { text = File.ReadAllText(path); } catch { State.Iis.Installed = false; return; }
+            var doc = ConfigParsers.LoadXml(text);
+            if (doc == null) { State.Iis.Installed = false; return; }
+            State.Iis = Parse(doc, path);
+            var major = Reg.GetInt(@"SOFTWARE\Microsoft\InetStp", "MajorVersion");
+            var minor = Reg.GetInt(@"SOFTWARE\Microsoft\InetStp", "MinorVersion");
+            if (major.HasValue) State.Iis.Version = $"{major}.{minor ?? 0}";
+            RunXmlRulesOn(path, "IIS applicationHost.config");
+        }
+
+        public static IisInfo Parse(XDocument doc, string configPath)
+        {
+            var info = new IisInfo { Installed = true, ConfigPath = configPath };
+            var root = doc.Root!;
+            var pools = root.Element("system.applicationHost")?.Element("applicationPools");
+            var poolDefaults = pools?.Element("applicationPoolDefaults");
+            foreach (var p in pools?.Elements("add") ?? Enumerable.Empty<XElement>())
+            {
+                var pm = p.Element("processModel") ?? poolDefaults?.Element("processModel");
+                var ap = new IisAppPool
+                {
+                    Name = (string?)p.Attribute("name") ?? "",
+                    ManagedRuntimeVersion = (string?)p.Attribute("managedRuntimeVersion") ?? (string?)poolDefaults?.Attribute("managedRuntimeVersion") ?? "v4.0",
+                    PipelineMode = (string?)p.Attribute("managedPipelineMode") ?? "Integrated",
+                    Enable32Bit = ((string?)p.Attribute("enable32BitAppOnWin64") ?? "false").Equals("true", StringComparison.OrdinalIgnoreCase),
+                    IdentityType = (string?)pm?.Attribute("identityType") ?? "ApplicationPoolIdentity",
+                    UserName = (string?)pm?.Attribute("userName"),
+                    StartMode = (string?)p.Attribute("startMode"),
+                };
+                foreach (var ev in p.Element("environmentVariables")?.Elements("add") ?? Enumerable.Empty<XElement>())
+                {
+                    var n = (string?)ev.Attribute("name") ?? ""; var v = (string?)ev.Attribute("value");
+                    ap.EnvVars.Add((n, Regex.IsMatch(n, @"(?i)(password|secret|token|apikey|api_key|key|connectionstring)") ? Redactor.Mask(v) : (v ?? "")));
+                }
+                info.AppPools.Add(ap);
+            }
+            var sitesEl = root.Element("system.applicationHost")?.Element("sites");
+            var siteDefLog = sitesEl?.Element("siteDefaults")?.Element("logFile");
+            foreach (var s in sitesEl?.Elements("site") ?? Enumerable.Empty<XElement>())
+            {
+                var site = new IisSite { Name = (string?)s.Attribute("name") ?? "", Id = (long?)s.Attribute("id") ?? 0 };
+                foreach (var b in s.Element("bindings")?.Elements("binding") ?? Enumerable.Empty<XElement>())
+                {
+                    var bi = ((string?)b.Attribute("bindingInformation") ?? "").Split(':', 3);
+                    int.TryParse(bi.Length > 1 ? bi[1] : "", out var port);
+                    site.Bindings.Add(new IisBinding
+                    {
+                        Protocol = (string?)b.Attribute("protocol") ?? "",
+                        Address = bi.Length > 0 ? bi[0] : "",
+                        Port = port,
+                        Host = bi.Length > 2 ? bi[2] : "",
+                        SslFlags = (string?)b.Attribute("sslFlags"),
+                    });
+                }
+                foreach (var a in s.Elements("application"))
+                {
+                    var vd = a.Elements("virtualDirectory").FirstOrDefault(v => (string?)v.Attribute("path") == "/") ?? a.Element("virtualDirectory");
+                    site.Applications.Add(new IisApp
+                    {
+                        Path = (string?)a.Attribute("path") ?? "/",
+                        AppPool = (string?)a.Attribute("applicationPool") ?? (string?)sitesEl?.Element("applicationDefaults")?.Attribute("applicationPool"),
+                        PhysicalPath = (string?)vd?.Attribute("physicalPath"),
+                    });
+                }
+                var lf = s.Element("logFile") ?? siteDefLog;
+                site.LogDirectory = (string?)lf?.Attribute("directory") ?? @"%SystemDrive%\inetpub\logs\LogFiles";
+                site.LogEnabled = !(((string?)lf?.Attribute("enabled")) ?? "true").Equals("false", StringComparison.OrdinalIgnoreCase);
+                foreach (var m in new[] { "anonymousAuthentication", "basicAuthentication", "windowsAuthentication", "digestAuthentication" })
+                {
+                    var defVal = AuthServerLevel(root, m, m == "anonymousAuthentication");
+                    var loc = AuthLocation(root, site.Name, m);
+                    site.Authentication[m] = loc ?? defVal;
+                }
+                info.Sites.Add(site);
+            }
+            return info;
+        }
+
+        private static bool AuthServerLevel(XElement root, string module, bool defaultVal)
+        {
+            var el = root.Element("system.webServer")?.Element("security")?.Element("authentication")?.Element(module);
+            var v = (string?)el?.Attribute("enabled");
+            return v == null ? defaultVal : v.Equals("true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool? AuthLocation(XElement root, string siteName, string module)
+        {
+            foreach (var l in root.Elements("location"))
+            {
+                var p = (string?)l.Attribute("path") ?? "";
+                if (!(p.Equals(siteName, StringComparison.OrdinalIgnoreCase) || p.StartsWith(siteName + "/", StringComparison.OrdinalIgnoreCase))) continue;
+                var el = l.Element("system.webServer")?.Element("security")?.Element("authentication")?.Element(module);
+                var v = (string?)el?.Attribute("enabled");
+                if (v != null) return v.Equals("true", StringComparison.OrdinalIgnoreCase);
+            }
+            return null;
+        }
+
+        private static void RunXmlRulesOn(string path, string target)
+        {
+            foreach (var rule in RuleCatalog.Rules.Values.Where(r => r.Kind == "xml-xpath" && r.Enabled))
+            {
+                if (rule.Files != null && !Glob.IsMatchAny(Path.GetFileName(path), rule.Files)) continue;
+                try { RuleEngine.RunXmlRule(rule, path, target); } catch { }
+            }
+        }
+    }
+
+    // ============================================================
+    // FIREWALL + LISTENER COLLECTOR
+    // ============================================================
+    [SupportedOSPlatform("windows")]
+    public static class NetworkCollector
+    {
+        private const string FwBase = @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy";
+        private const string FwPolicy = @"SOFTWARE\Policies\Microsoft\WindowsFirewall";
+
+        public static void Collect()
+        {
+            State.Network.Profiles = ReadProfiles();
+            State.Network.Rules = ReadRules();
+            State.Network.Listeners = ReadListeners();
+        }
+
+        private static List<FirewallProfile> ReadProfiles()
+        {
+            var list = new List<FirewallProfile>();
+            foreach (var (key, name) in new[] { ("DomainProfile", "Domain"), ("StandardProfile", "Private"), ("PublicProfile", "Public") })
+            {
+                int? Pick(string v) => Reg.GetInt($@"{FwPolicy}\{key}", v) ?? Reg.GetInt($@"{FwBase}\{key}", v);
+                var en = Pick("EnableFirewall"); var inb = Pick("DefaultInboundAction"); var outb = Pick("DefaultOutboundAction");
+                list.Add(new FirewallProfile
+                {
+                    Name = name,
+                    Enabled = en.HasValue ? en != 0 : true,
+                    DefaultInbound = inb == 0 ? "Allow" : "Block",
+                    DefaultOutbound = outb == 1 ? "Block" : "Allow",
+                });
+            }
+            return list;
+        }
+
+        private static List<FirewallRule> ReadRules()
+        {
+            var rules = new List<FirewallRule>();
+            foreach (var (path, source) in new[] { ($@"{FwBase}\FirewallRules", "local"), ($@"{FwPolicy}\FirewallRules", "gpo") })
+            {
+                foreach (var name in Reg.ValueNames(path))
+                {
+                    var raw = Reg.GetString(path, name);
+                    if (raw == null) continue;
+                    var r = ParseRule(name, raw, source);
+                    if (r != null) rules.Add(r);
+                }
+            }
+            return rules;
+        }
+
+        private static FirewallRule? ParseRule(string id, string raw, string source)
+        {
+            var r = new FirewallRule { Id = id, Source = source, Enabled = true };
+            foreach (var t in raw.Split('|', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = t.IndexOf('='); if (eq <= 0) continue;
+                string k = t[..eq], v = t[(eq + 1)..];
+                switch (k)
+                {
+                    case "Action": r.Action = v; break;
+                    case "Active": r.Enabled = v.Equals("TRUE", StringComparison.OrdinalIgnoreCase); break;
+                    case "Dir": r.Direction = v; break;
+                    case "Protocol": r.Protocol = v switch { "6" => "TCP", "17" => "UDP", "1" => "ICMPv4", "58" => "ICMPv6", "256" => "Any", _ => v }; break;
+                    case "Profile": r.Profiles.Add(v); break;
+                    case "App": r.Program = v; break;
+                    case "Svc": r.Service = v; break;
+                    case "Name": r.Name = v; break;
+                    case "EmbedCtxt": r.Group = v; break;
+                    default:
+                        if (k.StartsWith("LPort")) r.LocalPorts.Add(v);
+                        else if (k.StartsWith("RPort")) r.RemotePorts.Add(v);
+                        else if (k is "LA4" or "LA6") r.LocalAddresses.Add(v);
+                        else if (k is "RA4" or "RA6") r.RemoteAddresses.Add(v);
+                        break;
+                }
+            }
+            if (string.IsNullOrEmpty(r.Direction) || string.IsNullOrEmpty(r.Action)) return null;
+            return r;
+        }
+
+        private static bool PortMatches(IReadOnlyCollection<string> ports, int port)
+        {
+            if (ports.Count == 0) return true;
+            foreach (var p in ports)
+            {
+                if (p == "*") return true;
+                if (p is "RPC" or "RPC-EPMap" or "IPHTTPSIn" or "Teredo" or "mDNS") continue;
+                var dash = p.IndexOf('-');
+                if (dash > 0 && int.TryParse(p[..dash], out var lo) && int.TryParse(p[(dash + 1)..], out var hi)) { if (port >= lo && port <= hi) return true; }
+                else if (int.TryParse(p, out var single) && single == port) return true;
+            }
+            return false;
+        }
+
+        private static bool IsAnyRemote(FirewallRule r) =>
+            r.RemoteAddresses.Count == 0 || r.RemoteAddresses.Any(a => a is "*" or "0.0.0.0-255.255.255.255" or "Internet" or "0.0.0.0/0" or "::/0");
+
+        private static void Evaluate(ListenerRow l)
+        {
+            if (l.Scope == "loopback") { l.Verdict = "loopback-only"; l.ReachableFrom = "local"; return; }
+            var applicable = State.Network.Rules.Where(r => r.Enabled && r.Direction == "In" &&
+                (r.Protocol is "Any" || r.Protocol.Equals(l.Protocol, StringComparison.OrdinalIgnoreCase)) &&
+                PortMatches(r.LocalPorts, l.Port)).ToList();
+            var blocks = applicable.Where(r => r.Action == "Block").ToList();
+            var allows = applicable.Where(r => r.Action == "Allow").ToList();
+            if (blocks.Count > 0) { l.Verdict = "blocked"; l.MatchedRules = blocks.Select(b => b.Name).Distinct().Take(5).ToList(); return; }
+            if (allows.Count > 0)
+            {
+                l.Verdict = "allowed"; l.ReachableFrom = allows.Any(IsAnyRemote) ? "any" : "restricted";
+                l.MatchedRules = allows.Select(a => a.Name).Distinct().Take(5).ToList(); return;
+            }
+            bool anyDefaultBlock = State.Network.Profiles.Any(p => p.DefaultInbound == "Block");
+            l.Verdict = anyDefaultBlock ? "default-block" : "default-allow";
+            if (!anyDefaultBlock) l.ReachableFrom = "any";
+        }
+
+        private static List<ListenerRow> ReadListeners()
+        {
+            var list = new List<ListenerRow>();
+            try
+            {
+                var props = IPGlobalProperties.GetIPGlobalProperties();
+                foreach (var ep in props.GetActiveTcpListeners())
+                    list.Add(new ListenerRow { Protocol = "TCP", Address = ep.Address.ToString(), Port = ep.Port, Scope = ScopeOf(ep.Address.ToString()) });
+                foreach (var ep in props.GetActiveUdpListeners())
+                    list.Add(new ListenerRow { Protocol = "UDP", Address = ep.Address.ToString(), Port = ep.Port, Scope = ScopeOf(ep.Address.ToString()) });
+            }
+            catch { }
+            foreach (var l in list) Evaluate(l);
+            return list.OrderBy(l => l.Port).ThenBy(l => l.Protocol).ToList();
+        }
+
+        private static string ScopeOf(string addr)
+        {
+            if (!IPAddress.TryParse(addr, out var ip)) return "specific";
+            if (IPAddress.IsLoopback(ip)) return "loopback";
+            if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)) return "all-interfaces";
+            return "specific";
+        }
+    }
+
+    // ============================================================
+    // BUILTIN CHECKS (HOST, IIS, FW, NET, LIB)
+    // ============================================================
+    public static class Checks
+    {
+        private static readonly HashSet<int> SensitivePorts = new() { 21, 23, 135, 139, 445, 1433, 1434, 3306, 3389, 5432, 5900, 5985, 5986, 1521, 27017, 6379, 9200, 11211, 2375 };
+        private static readonly HashSet<int> HighPorts = new() { 21, 23, 445, 1433, 3389, 5900, 3306, 5432, 27017, 6379, 2375 };
+        private static readonly Dictionary<int, string> LegacyClearText = new() { [21] = "FTP", [23] = "Telnet", [69] = "TFTP", [512] = "rexec", [513] = "rlogin", [514] = "rsh", [5900] = "VNC" };
+        private static readonly Dictionary<int, string> DataPorts = new() { [1433] = "SQL Server", [3306] = "MySQL", [5432] = "PostgreSQL", [6379] = "Redis", [27017] = "MongoDB", [9200] = "Elasticsearch", [11211] = "Memcached", [2375] = "Docker API", [1521] = "Oracle" };
+
+        public static void RunAll()
+        {
+            var now = DateTime.UtcNow;
+            Guard("HOST", () => Host(now));
+            Guard("NETWORK", () => Network(now));
+            Guard("IIS", () => Iis(now));
+            Guard("LIB", () => Libraries(now));
+        }
+
+        private static RuleDef R(string id) => RuleCatalog.Rules[id];
+
+        public static void Host(DateTime now)
+        {
+            var h = State.Host; var host = Environment.MachineName;
+            if (h.Os.Build > 0 && Lifecycle.Data.WindowsServerBuild.TryGetValue(h.Os.Build.ToString(), out var eol) && Lifecycle.Passed(eol, now))
+                State.Emit(R("HOST-001"), host, $"{h.Os.Caption} build {h.Os.Build} - support ended {eol}");
+            var newest = h.Hotfixes.Where(x => x.InstalledOn.HasValue).Select(x => x.InstalledOn!.Value).DefaultIfEmpty().Max();
+            if (h.Hotfixes.Count > 0 && newest != default && (now - newest).TotalDays > 90)
+                State.Emit(R("HOST-002"), host, $"newest hotfix installed {newest:yyyy-MM-dd} ({(int)(now - newest).TotalDays} days ago)");
+            var s = h.Security;
+            if (s.Smb1Explicit == 1) State.Emit(R("HOST-003"), host, @"LanmanServer\Parameters\SMB1 = 1");
+            foreach (var t in s.Tls.Where(t => t.Protocol != "TLS 1.2" && t.EffectivelyEnabled))
+                State.Emit(R("HOST-004"), host, $"{t.Protocol} server side enabled ({(t.Enabled.HasValue ? "explicit" : "OS default")})",
+                    confidence: t.Enabled.HasValue ? "high" : "medium");
+            if (s.RdpEnabled == true && s.RdpNla == false) State.Emit(R("HOST-005"), host, $"RDP enabled on port {s.RdpPort ?? 3389}, UserAuthentication=0");
+            if (s.UacEnabled == false) State.Emit(R("HOST-006"), host, "EnableLUA = 0");
+            if (s.DefenderRealtimeDisabledByPolicy == true) State.Emit(R("HOST-007"), host, "Defender real-time disabled by policy");
+            if (s.AutoAdminLogon) State.Emit(R("HOST-008"), host, "Winlogon AutoAdminLogon=1" + (s.DefaultPasswordPresent ? ", DefaultPassword present" : ""));
+            else if (s.DefaultPasswordPresent) State.Emit(R("HOST-008"), host, "Winlogon DefaultPassword present");
+            foreach (var svc in h.Services.Where(x => !string.Equals(x.StartMode, "Disabled", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(x.Path)))
+                if (IsUnquotedPath(svc.Path))
+                    State.Emit(R("HOST-009"), host, $"{svc.Name}: {svc.Path}  (account {svc.Account})",
+                        sev: (svc.Account ?? "").Contains("LocalSystem", StringComparison.OrdinalIgnoreCase) ? Severity.High : Severity.Medium);
+            foreach (var rt in h.DotNetRuntimes)
+            {
+                var mm = Regex.Match(rt.Version, @"^(\d+\.\d+)");
+                if (mm.Success && Lifecycle.Data.Dotnet.TryGetValue(mm.Value, out var d) && Lifecycle.Passed(d, now))
+                    State.Emit(R("HOST-010"), host, $"{rt.Name} {rt.Version} - support ended {d}", rt.Path);
+            }
+            foreach (var c in h.Certificates)
+            {
+                var label = $"{c.Subject} [{c.Thumbprint[..Math.Min(8, c.Thumbprint.Length)]}] expires {c.NotAfter:yyyy-MM-dd}";
+                if (c.NotAfter < now) State.Emit(R("HOST-011"), host, label);
+                else if (c.NotAfter < now.AddDays(30)) State.Emit(R("HOST-012"), host, label);
+                if (c.SignatureAlgorithm.Contains("sha1", StringComparison.OrdinalIgnoreCase) ||
+                    (c.KeyAlgorithm.Contains("RSA", StringComparison.OrdinalIgnoreCase) && c.KeySize is > 0 and < 2048))
+                    State.Emit(R("HOST-013"), host, $"{c.Subject}: {c.SignatureAlgorithm}, {c.KeyAlgorithm} {c.KeySize} bits");
+            }
+        }
+
+        private static bool IsUnquotedPath(string path)
+        {
+            path = path.Trim();
+            if (path.StartsWith('"') || path.StartsWith('\\')) return false;
+            var m = Regex.Match(path, @"^(.*?\.exe)\b", RegexOptions.IgnoreCase);
+            var exe = m.Success ? m.Groups[1].Value : path;
+            if (exe.StartsWith("%SystemRoot%", StringComparison.OrdinalIgnoreCase) || exe.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase)) return false;
+            return exe.Contains(' ');
+        }
+
+        public static void Network(DateTime now)
+        {
+            var host = Environment.MachineName;
+            foreach (var p in State.Network.Profiles)
+            {
+                if (p.Enabled == false) State.Emit(R("FW-001"), host, $"{p.Name} profile: EnableFirewall=0");
+                if (p.DefaultInbound == "Allow") State.Emit(R("FW-004"), host, $"{p.Name} profile: DefaultInboundAction=Allow");
+            }
+            foreach (var r in State.Network.Rules.Where(r => r.Enabled && r.Direction == "In" && r.Action == "Allow"))
+            {
+                bool anyPort = r.LocalPorts.Count == 0 || r.LocalPorts.Contains("*");
+                if (anyPort && r.Protocol == "Any" && string.IsNullOrEmpty(r.Program) && string.IsNullOrEmpty(r.Service) && IsAnyRemote(r))
+                { State.Emit(R("FW-002"), host, $"'{r.Name}' ({r.Source}) profiles={ProfilesOf(r)}"); continue; }
+                if (!IsAnyRemote(r) || anyPort) continue;
+                foreach (var port in SensitivePorts.Where(p => PortMatches(r.LocalPorts, p)))
+                    State.Emit(R("FW-003"), host, $"'{r.Name}' ({r.Source}) allows {r.Protocol}/{port} from any remote, profiles={ProfilesOf(r)}",
+                        sev: HighPorts.Contains(port) ? Severity.High : Severity.Medium);
+            }
+            foreach (var l in State.Network.Listeners.Where(l => l.Scope != "loopback"))
+            {
+                if (LegacyClearText.TryGetValue(l.Port, out var svc) && l.Protocol == "TCP" && l.Verdict != "blocked")
+                    State.Emit(R("NET-001"), host, $"{svc} listening on {l.Address}:{l.Port}, firewall: {l.Verdict}");
+                if (DataPorts.TryGetValue(l.Port, out var data) && l.Protocol == "TCP" && l.Scope == "all-interfaces" && l.Verdict is "allowed" or "default-allow")
+                    State.Emit(R("NET-002"), host, $"{data} on {l.Address}:{l.Port} - firewall: {l.Verdict}, reachable: {l.ReachableFrom ?? "?"}",
+                        sev: l.ReachableFrom == "any" ? Severity.High : Severity.Medium);
+            }
+        }
+
+        private static bool IsAnyRemote(FirewallRule r) =>
+            r.RemoteAddresses.Count == 0 || r.RemoteAddresses.Any(a => a is "*" or "0.0.0.0-255.255.255.255" or "Internet" or "0.0.0.0/0" or "::/0");
+        private static bool PortMatches(IReadOnlyCollection<string> ports, int port)
+        {
+            if (ports.Count == 0) return true;
+            foreach (var p in ports)
+            {
+                if (p == "*") return true;
+                if (p is "RPC" or "RPC-EPMap" or "IPHTTPSIn" or "Teredo" or "mDNS") continue;
+                var dash = p.IndexOf('-');
+                if (dash > 0 && int.TryParse(p[..dash], out var lo) && int.TryParse(p[(dash + 1)..], out var hi)) { if (port >= lo && port <= hi) return true; }
+                else if (int.TryParse(p, out var single) && single == port) return true;
+            }
+            return false;
+        }
+        private static string ProfilesOf(FirewallRule r) => r.Profiles.Count == 0 ? "All" : string.Join(',', r.Profiles);
+
+        public static void Iis(DateTime now)
+        {
+            var iis = State.Iis; if (!iis.Installed) return;
+            foreach (var pool in iis.AppPools)
+            {
+                var id = pool.IdentityType;
+                if (id.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase))
+                    State.Emit(R("IIS-002"), $"AppPool {pool.Name}", "identityType=LocalSystem");
+                else if (id.Equals("SpecificUser", StringComparison.OrdinalIgnoreCase) && Regex.IsMatch(pool.UserName ?? "", @"(?i)(^|\\)(administrator|admin|root)$|domain admins"))
+                    State.Emit(R("IIS-002"), $"AppPool {pool.Name}", $"runs as {pool.UserName}");
+                if (pool.ManagedRuntimeVersion == "v2.0") State.Emit(R("IIS-004"), $"AppPool {pool.Name}", "managedRuntimeVersion=v2.0");
+                foreach (var ev in pool.EnvVars.Where(e => Redactor.IsMasked(e.ValueMasked)))
+                    State.Emit(R("IIS-007"), $"AppPool {pool.Name}", $"{ev.Name}={ev.ValueMasked}");
+            }
+            foreach (var site in iis.Sites)
+            {
+                bool http = site.Bindings.Any(b => b.Protocol.Equals("http", StringComparison.OrdinalIgnoreCase));
+                bool https = site.Bindings.Any(b => b.Protocol.Equals("https", StringComparison.OrdinalIgnoreCase));
+                if (http && !https) State.Emit(R("IIS-001"), $"Site {site.Name}", string.Join(", ", site.Bindings.Select(b => $"{b.Protocol}:{b.Port}")));
+                site.Authentication.TryGetValue("basicAuthentication", out var basic);
+                if (basic && !https) State.Emit(R("IIS-003"), $"Site {site.Name}", "basicAuthentication enabled, no HTTPS binding");
+                if (!site.LogEnabled) State.Emit(R("IIS-005"), $"Site {site.Name}", "logFile enabled=false");
+                site.Authentication.TryGetValue("anonymousAuthentication", out var anon);
+                site.Authentication.TryGetValue("windowsAuthentication", out var win);
+                if (anon && (win || basic)) State.Emit(R("IIS-008"), $"Site {site.Name}", $"anonymous + {(win ? "windows" : "basic")} enabled");
+                if (https) State.Emit(R("IIS-006"), $"Site {site.Name}", "no HSTS header detected (static check)");
+            }
+        }
+
+        public static void Libraries(DateTime now)
+        {
+            foreach (var f in State.Files.Values)
+            {
+                var name = Path.GetFileName(f.Path);
+                if (!name.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    var text = File.ReadAllText(f.Path);
+                    using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                    if (!doc.RootElement.TryGetProperty("runtimeOptions", out var ro)) continue;
+                    string? version = null;
+                    if (ro.TryGetProperty("framework", out var fw)) version = fw.GetProperty("version").GetString();
+                    if (version == null) continue;
+                    var mm = Regex.Match(version, @"^(\d+\.\d+)");
+                    if (mm.Success && Lifecycle.Data.Dotnet.TryGetValue(mm.Value, out var eol) && Lifecycle.Passed(eol, now))
+                        State.Emit(R("LIB-002"), f.Path, $"targets {version} - support ended {eol}", f.Path);
+                }
+                catch { }
+            }
+        }
+
+        private static void Guard(string name, Action a) { try { a(); } catch { } }
+    }
+
+    // ============================================================
+    // FILE SCANNER (walks, filters, runs rules)
+    // ============================================================
+    public static class FileScanner
+    {
+        public static readonly HashSet<string> TextExts = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".txt",".json",".config",".ini",".xml",".yaml",".yml",".conf",".env",".log",".cfg",".properties",".toml",".csv",".md",".sql",
+            ".cs",".js",".ts",".py",".php",".html",".htm",".ps1",".bat",".cmd",".sh",".asp",".aspx",".jsp",".rb",".go",".java",".kt",
+            ".swift",".vue",".jsx",".tsx",".cnf",".htaccess",".reg",".inf",".manifest",".plist",".gradle",".sbt",".csproj",".vbproj",
+            ".fsproj",".props",".targets",".sln",".dockerfile",".tf",".tfvars",".cshtml",".razor",".vbhtml",".ascx",".asax",".master",
+            ".svelte",".astro",".mjs",".cjs"
+        };
+        public static readonly HashSet<string> BinExts = new(StringComparer.OrdinalIgnoreCase)
+        { ".dll", ".exe", ".sys", ".ocx", ".cpl", ".scr", ".drv", ".node", ".winmd", ".pdb" };
+        private static readonly HashSet<string> SkipDirs = new(StringComparer.OrdinalIgnoreCase)
+        { "node_modules", ".git", ".vs", "bin", "obj", "packages", "$Recycle.Bin", "System Volume Information", "Recovery", "Boot", "WinSxS", "DriverStore", "System32", "SysWOW64" };
+
+        public static (List<string> textFiles, List<string> binFiles) Collect(string root, int maxDepth)
+        {
+            var text = new List<string>(); var bin = new List<string>();
+            Walk(root, 0, maxDepth, text, bin);
+            return (text, bin);
+        }
+
+        private static void Walk(string dir, int depth, int maxDepth, List<string> text, List<string> bin)
+        {
+            if (depth > maxDepth) return;
+            string[] files; string[] subs;
+            try { files = Directory.GetFiles(dir); } catch { return; }
+            try { subs = Directory.GetDirectories(dir); } catch { subs = Array.Empty<string>(); }
+            foreach (var f in files)
+            {
+                var ext = Path.GetExtension(f);
+                bool t = TextExts.Contains(ext), b = BinExts.Contains(ext);
+                if (!t && !b) continue;
+                Interlocked.Increment(ref State.Stats.FilesVisited);
+                if (t) text.Add(f); else bin.Add(f);
+            }
+            foreach (var s in subs)
+            {
+                try { if (SkipDirs.Contains(Path.GetFileName(s))) continue; if (new FileInfo(s).Attributes.HasFlag(FileAttributes.ReparsePoint)) { Interlocked.Increment(ref State.Errors.ReparseSkipped); continue; } } catch { continue; }
+                Walk(s, depth + 1, maxDepth, text, bin);
+            }
+        }
+
+        public static void ScanTextFile(string path, string drive)
+        {
+            State.FileToDrive[path] = drive;
+            long size;
+            try { size = new FileInfo(path).Length; } catch { return; }
+            if (size > 10L * 1024 * 1024) { State.Errors.TooLarge.Add(path); Interlocked.Increment(ref State.Stats.FilesFailed); return; }
+            string text;
+            try { text = File.ReadAllText(path); }
+            catch (UnauthorizedAccessException) { State.Errors.AccessDenied.Add(path); Interlocked.Increment(ref State.Stats.FilesFailed); return; }
+            catch (IOException) { State.Errors.FileLocked.Add(path); Interlocked.Increment(ref State.Stats.FilesFailed); return; }
+            catch { Interlocked.Increment(ref State.Stats.FilesFailed); return; }
+
+            Interlocked.Increment(ref State.Stats.FilesScanned);
+            Interlocked.Add(ref State.Stats.BytesScanned, size);
+            var lines = text.Split('\n');
+            Interlocked.Add(ref State.Stats.LinesScanned, lines.Length);
+
+            // text-regex rules from catalog
+            var applicable = RuleCatalog.Rules.Values.Where(r => r.Enabled && r.Kind == "text-regex" && Glob.IsMatchAny(Path.GetFileName(path), r.Files)).ToList();
+            foreach (var rule in applicable)
+            {
+                try { RuleEngine.RunTextRule(rule, path, Path.GetFileName(path), drive); } catch { }
+            }
+
+            // web patterns (v4.2 builtin regex)
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                if (line.Length == 0 || line.Length > 4000) continue;
+                foreach (var p in WebPatterns.All)
+                {
+                    if (!p.Rx.IsMatch(line)) continue;
+                    var f = new Finding
+                    {
+                        RuleId = "WEB-" + p.Name,
+                        Title = p.Name,
+                        Category = p.Category,
+                        Severity = p.Sev,
+                        Target = drive,
+                        File = path,
+                        Line = i + 1,
+                        Evidence = line.Trim(),
+                        Source = "WEB",
+                        Cwe = p.Cwe,
+                        Owasp = p.Owasp,
+                        Confidence = "medium"
+                    };
+                    if (State.Findings.TryAdd(f.Key, f))
+                    {
+                        State.RuleHits.AddOrUpdate(f.RuleId, 1, (_, v) => v + 1);
+                        State.Files.AddOrUpdate(path, pth => {
+                            var ff = new FileAgg { Path = pth, Drive = drive };
+                            try { var fi = new FileInfo(pth); ff.Size = fi.Length; ff.Modified = fi.LastWriteTime; ff.Created = fi.CreationTime; } catch { }
+                            IncrementSevLocal(ff, f.Severity); return ff;
+                        },
+                            (_, ex) => { lock (ex) IncrementSevLocal(ex, f.Severity); return ex; });
+                    }
+                }
+            }
+        }
+
+        private static void IncrementSevLocal(FileAgg ff, Severity s)
+        {
+            switch (s)
+            {
+                case Severity.Critical: ff.Critical++; break;
+                case Severity.High: ff.High++; break;
+                case Severity.Medium: ff.Medium++; break;
+                case Severity.Low: ff.Low++; break;
+                case Severity.Info: ff.Info++; break;
+            }
+        }
+
+        public static void ScanJsonFile(string path, string drive)
+        {
+            var applicable = RuleCatalog.Rules.Values.Where(r => r.Enabled && r.Kind == "json-key" && Glob.IsMatchAny(Path.GetFileName(path), r.Files)).ToList();
+            foreach (var rule in applicable)
+            {
+                try { RuleEngine.RunJsonRule(rule, path, drive); } catch { }
+            }
+        }
+
+        public static void ScanXmlFile(string path, string drive)
+        {
+            var applicable = RuleCatalog.Rules.Values.Where(r => r.Enabled && r.Kind == "xml-xpath" && Glob.IsMatchAny(Path.GetFileName(path), r.Files)).ToList();
+            foreach (var rule in applicable)
+            {
+                try { RuleEngine.RunXmlRule(rule, path, drive); } catch { }
+            }
+        }
+
+        public static void RunFileExistsRules(string root, string drive)
+        {
+            var files = new List<string>(); var dirs = new List<string>();
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Take(50_000))
+                {
+                    if (SkipDirs.Any(s => f.Contains(Path.DirectorySeparatorChar + s + Path.DirectorySeparatorChar))) continue;
+                    files.Add(f.Substring(root.Length).TrimStart('\\', '/').Replace('\\', '/'));
+                }
+                foreach (var d in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories).Take(10_000))
+                    dirs.Add(d.Substring(root.Length).TrimStart('\\', '/').Replace('\\', '/'));
+            }
+            catch { }
+            foreach (var rule in RuleCatalog.Rules.Values.Where(r => r.Enabled && r.Kind == "file-exists"))
+            {
+                try { RuleEngine.RunFileExists(rule, root, files, dirs, drive); } catch { }
+            }
+        }
+    }
+
+    // ============================================================
+    // WEB PATTERNS (v4.2 client-side)
+    // ============================================================
+    public sealed class WebPattern { public string Name = "", Category = "web"; public Severity Sev; public Regex Rx = new("."); public string? Cwe, Owasp; }
+
+    public static class WebPatterns
+    {
+        public static readonly List<WebPattern> All = Build();
+
+        private static List<WebPattern> Build()
+        {
+            var list = new List<WebPattern>();
+            void Add(string name, string pat, Severity sev, string cat, string? cwe = null, string? owasp = null)
+                => list.Add(new WebPattern
+                {
+                    Name = name,
+                    Category = cat,
+                    Sev = sev,
+                    Cwe = cwe,
+                    Owasp = owasp,
+                    Rx = new Regex(pat, RegexOptions.Compiled | RegexOptions.IgnoreCase)
+                });
+            Add("WebStorage", @"\b(?:localStorage|sessionStorage|indexedDB|document\.cookie|cookieStore|openDatabase)\b", Severity.Medium, "web");
+            Add("ServiceWorker", @"\b(?:serviceWorker|skipWaiting|clients\.claim|importScripts|PushManager|SyncManager|workbox|respondWith|waitUntil)\b", Severity.Low, "web");
+            Add("WebCache", @"\b(?:caches\.(?:open|match|delete|keys)|CacheStorage|cache\.put|cache\.addAll)\b", Severity.Low, "web");
+            Add("NetworkCall", @"\b(?:fetch|axios|XMLHttpRequest|WebSocket|EventSource|sendBeacon|HubConnectionBuilder)\b|\$\.(?:get|post|getJSON)\s*\(", Severity.Info, "web");
+            Add("AuthKeyword", @"\b(?:Authorization|Bearer|accessToken|refreshToken|JWT|OTP|withCredentials|one-time-code)\b", Severity.Medium, "auth");
+            Add("BrowserAPI", @"\b(?:clipboard|geolocation|mediaDevices|getUserMedia|permissions|Notification|BroadcastChannel|postMessage|MessageChannel|window\.open|PublicKeyCredential)\b", Severity.Low, "web");
+            Add("WebPolicy", @"\b(?:Content-Security-Policy|Access-Control-Allow-Origin|X-Frame-Options|Strict-Transport-Security|SameSite|HttpOnly|AntiForgeryToken|X-CSRF-Token)\b", Severity.Medium, "config");
+            Add("SensitiveIdent", @"\b(?:password|passwd|secret|api[_-]?key|client[_-]?secret|connectionString|privateKey|accessToken|refreshToken)\b", Severity.Info, "secrets");
+            Add("ThirdParty", @"\b(?:iframe|script\s+src|import\s*\(|@import|analytics|gtag)\b", Severity.Low, "web");
+            Add("ServerBoundary", @"\b(?:HttpGet|HttpPost|HttpPut|HttpDelete|HttpPatch|Authorize|AllowAnonymous|ValidateAntiForgeryToken|MapGet|MapPost|UseCors|UseAuthentication|UseAuthorization)\b", Severity.Medium, "auth");
+            Add("DynamicEndpoint", @"\b(?:Url\.Action|Url\.RouteUrl|Html\.BeginForm|asp-action|asp-controller|baseURL|baseUrl|apiUrl)\b", Severity.Info, "web");
+            return list;
+        }
+    }
+
+    // ============================================================
+    // PE INVENTORY + BINARY STRINGS
+    // ============================================================
+    public static class PeInventory
+    {
+        public static void Process(string path)
+        {
+            string? fv = null, pv = null, c = null, p = null, dn = null;
+            try { var vi = FileVersionInfo.GetVersionInfo(path); fv = vi.FileVersion; pv = vi.ProductVersion; c = vi.CompanyName; p = vi.ProductName; } catch { }
+            try { var an = System.Reflection.AssemblyName.GetAssemblyName(path); dn = an.Version?.ToString(); if (string.IsNullOrEmpty(p)) p = an.Name; } catch { }
+            if (fv == null && pv == null && c == null && dn == null) return;
+            var key = $"{c}|{p}|{fv}|{pv}|{dn}";
+            var agg = State.Pe.GetOrAdd(key, _ => new PeInfo { Company = c, Product = p, FileVersion = fv, ProductVersion = pv, DotNetVersion = dn });
+            Interlocked.Increment(ref agg.Count);
+            lock (agg.Samples) { if (agg.Samples.Count < 3) agg.Samples.Add(path); }
+        }
+    }
+
+    public static class BinaryStrings
+    {
+        public static void Scan(string path, string drive)
+        {
+            long len; try { len = new FileInfo(path).Length; } catch { return; }
+            if (len > 80L * 1024 * 1024) { State.Errors.TooLarge.Add(path); return; }
+            byte[] data; try { data = File.ReadAllBytes(path); } catch { return; }
+            Interlocked.Increment(ref State.Stats.FilesScanned);
+            Interlocked.Add(ref State.Stats.BytesScanned, len);
+            var sb = new StringBuilder(); int lineNo = 0;
+            for (int i = 0; i < data.Length; i++)
+            {
+                byte b = data[i];
+                if (b >= 0x20 && b < 0x7F) sb.Append((char)b);
+                else
+                {
+                    if (sb.Length >= 16)
+                    {
+                        lineNo++;
+                        var s = sb.ToString(); if (s.Length > 4000) s = s[..4000];
+                        foreach (var rule in RuleCatalog.Rules.Values.Where(r => r.Enabled && r.Kind == "text-regex"))
+                            if (Glob.IsMatchAny(Path.GetFileName(path), rule.Files))
+                                try { RuleEngine.RunTextRule(rule, path, Path.GetFileName(path), drive); } catch { }
+                    }
+                    sb.Clear();
+                }
+            }
+        }
+    }
+
+    // ============================================================
+    // HIGH RISK PATHS
+    // ============================================================
+    public static class HighRiskPaths
+    {
+        private static readonly string[] Paths =
+        {
+            @".ssh\id_rsa", @".ssh\id_ed25519", @".ssh\id_ecdsa", @".ssh\id_dsa",
+            @".aws\credentials", @".aws\config",
+            @".azure\accessTokens.json", @".azure\azureProfile.json",
+            @".docker\config.json", @".npmrc", @".pypirc", @".netrc",
+            @".git-credentials", @".gitconfig", @".kube\config",
+            @".terraform.d\credentials.tfrc.json", @".terraformrc",
+            @"AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt",
+            @"AppData\Roaming\gcloud\application_default_credentials.json",
+            @"AppData\Roaming\gcloud\credentials.db",
+        };
+
+        public static void Scan()
+        {
+            var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            foreach (var rel in Paths)
+            {
+                string full; try { full = System.IO.Path.Combine(profile, rel); } catch { continue; }
+                if (!File.Exists(full)) continue;
+                var rule = new RuleDef
+                {
+                    Id = "HRP-001",
+                    Title = "High-risk credential file present",
+                    Severity = Severity.Critical,
+                    Category = "secrets",
+                    Cwe = "CWE-522",
+                    Owasp = "A07:2021",
+                    Remediation = "Move to secret store; restrict ACL to current user only.",
+                };
+                State.Emit(rule, "UserProfile", $"Known credential file: {rel}", full);
+                // also scan content for secrets
+                try { FileScanner.ScanTextFile(full, "USERPROFILE"); } catch { }
+            }
+        }
+    }
+
+    // ============================================================
+    // DECODERS + VALIDATORS
+    // ============================================================
+    public static class SecretDecoders
+    {
+        public static string? TryDecodeJwt(string jwt)
+        {
+            try
+            {
+                var parts = jwt.Split('.');
+                if (parts.Length < 2) return null;
+                var p = parts[1].Replace('-', '+').Replace('_', '/');
+                p = p.PadRight(p.Length + (4 - p.Length % 4) % 4, '=');
+                return Encoding.UTF8.GetString(Convert.FromBase64String(p));
+            }
+            catch { return null; }
+        }
+        public static string? TryDecodeBase64(string b64)
+        {
+            try
+            {
+                var p = b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '=');
+                var bytes = Convert.FromBase64String(p);
+                if (bytes.Length < 4) return null;
+                var text = Encoding.UTF8.GetString(bytes);
+                int printable = text.Count(c => c >= 0x20 && c < 0x7F || c == '\n' || c == '\r' || c == '\t');
+                if (printable > text.Length * 0.9 && text.Length > 8) return text;
+            }
+            catch { }
+            return null;
+        }
+    }
+
+    public static class SecretValidators
+    {
+        public static bool PassLuhn(string s)
+        {
+            var d = new string(s.Where(char.IsDigit).ToArray());
+            if (d.Length < 13 || d.Length > 19) return false;
+            int sum = 0; bool alt = false;
+            for (int i = d.Length - 1; i >= 0; i--) { int x = d[i] - '0'; if (alt) { x *= 2; if (x > 9) x -= 9; } sum += x; alt = !alt; }
+            return sum % 10 == 0;
+        }
+        public static double Entropy(string s)
+        {
+            if (s.Length == 0) return 0;
+            var f = new Dictionary<char, int>();
+            foreach (var c in s) { if (f.ContainsKey(c)) f[c]++; else f[c] = 1; }
+            double e = 0;
+            foreach (var kv in f) { double p = (double)kv.Value / s.Length; e -= p * Math.Log(p, 2); }
+            return e;
+        }
+    }
+
+    // ============================================================
+    // ANALYSIS
+    // ============================================================
+    public sealed class ReportAnalysis
+    {
+        public List<Finding> AllFindings = new();
+        public List<FileAgg> Files = new();
+        public List<DuplicateSecret> Duplicates = new();
+        public List<FileAgg> RecentFiles = new(), StaleFiles = new();
+        public Dictionary<string, int> AgeHistogram = new();
+        public List<DecodedToken> Decoded = new();
+        public List<SensitiveArtifact> Artifacts = new();
+        public Dictionary<Severity, int> SevSummary = new();
+        public List<PeInfo> Pe = new();
+        public Dictionary<string, int> RuleHits = new();
+        public List<FileAgg> TopRisk = new();
+        public List<(string RuleId, string Title, string Category, Severity Sev, string? Cwe, string? Owasp, string? Remediation, int Hits)> RulesSummary = new();
+    }
+
+    public static class Analyzer
+    {
+        public static ReportAnalysis Build()
+        {
+            var a = new ReportAnalysis
+            {
+                AllFindings = State.Findings.Values.ToList(),
+                Files = State.Files.Values.ToList(),
+                Artifacts = State.Artifacts.ToList(),
+                Pe = State.Pe.Values.ToList(),
+                RuleHits = State.RuleHits.ToDictionary(kv => kv.Key, kv => kv.Value),
+            };
+            foreach (var f in a.AllFindings) a.SevSummary[f.Severity] = (a.SevSummary.TryGetValue(f.Severity, out var v) ? v : 0) + 1;
+            a.TopRisk = a.Files.OrderByDescending(x => x.RiskScore).Take(10).ToList();
+            a.Duplicates = a.AllFindings
+                .GroupBy(f => new { f.RuleId, f.Evidence })
+                .Where(g => g.Select(f => f.File).Distinct().Count() > 1)
+                .Where(g => g.First().Severity >= Severity.Medium)
+                .Select(g => new DuplicateSecret
+                {
+                    Category = g.Key.RuleId,
+                    Value = g.Key.Evidence,
+                    Locations = g.Select(f => $"{f.File}:{f.Line}").Distinct().ToList(),
+                }).OrderByDescending(d => d.Locations.Count).Take(30).ToList();
+
+            var now = DateTime.Now;
+            a.RecentFiles = a.Files.Where(f => f.Modified > now.AddDays(-30) && f.Modified <= now).OrderByDescending(f => f.Modified).ToList();
+            a.StaleFiles = a.Files.Where(f => f.Modified < now.AddDays(-365) && f.Modified > DateTime.MinValue.AddYears(1)).OrderBy(f => f.Modified).Take(30).ToList();
+            a.AgeHistogram = new() { ["< 30 days"] = 0, ["30d - 6mo"] = 0, ["6mo - 1y"] = 0, ["1y - 3y"] = 0, ["> 3y"] = 0 };
+            foreach (var f in a.Files)
+            {
+                var age = now - f.Modified;
+                if (age.TotalDays < 30) a.AgeHistogram["< 30 days"]++;
+                else if (age.TotalDays < 180) a.AgeHistogram["30d - 6mo"]++;
+                else if (age.TotalDays < 365) a.AgeHistogram["6mo - 1y"]++;
+                else if (age.TotalDays < 1095) a.AgeHistogram["1y - 3y"]++;
+                else a.AgeHistogram["> 3y"]++;
+            }
+            foreach (var f in a.AllFindings)
+            {
+                if (f.RuleId == "SEC-008" || f.RuleId == "JWT")
+                {
+                    var d = SecretDecoders.TryDecodeJwt(f.Evidence);
+                    if (d != null) a.Decoded.Add(new DecodedToken { File = f.File ?? "", Line = f.Line ?? 0, Type = "JWT", Original = f.Evidence, Decoded = d });
+                }
+            }
+            // Rules summary (all rules, even those with 0 hits)
+            a.RulesSummary = RuleCatalog.Rules.Values
+                .Select(r => (r.Id, r.Title, r.Category, r.Severity, r.Cwe, r.Owasp, r.Remediation, a.RuleHits.TryGetValue(r.Id, out var h) ? h : 0))
+                .OrderByDescending(x => x.Item8).ThenByDescending(x => x.Severity).ToList();
+            return a;
+        }
+    }
+
+    // ============================================================
+    // REPORT WRITERS
+    // ============================================================
+    public static class ReportWriter
+    {
+        private static string Esc(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s[0] is '=' or '+' or '-' or '@' or '\t' or '\r') s = "'" + s;
+            return s.IndexOfAny(new[] { ',', '"', '\n', '\r' }) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
+        }
+
+        public static void WriteTxt(string path, ReportAnalysis a)
+        {
+            using var sw = new StreamWriter(path, false, Encoding.UTF8);
+            sw.WriteLine("=== ConfigScanner v5.0 Report ===");
+            sw.WriteLine($"Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            sw.WriteLine($"Duration: {(State.ScanEnd - State.ScanStart).TotalSeconds:0.0}s");
+            sw.WriteLine($"Is Administrator: {State.IsAdmin}");
+            sw.WriteLine();
+            sw.WriteLine("=== SYSTEM ===");
+            sw.WriteLine($"OS: {State.Host.Os.Caption} build {State.Host.Os.Build}.{State.Host.Os.Ubr}");
+            sw.WriteLine($"Architecture: {State.Host.Os.Arch}");
+            sw.WriteLine($"Domain: {Environment.UserDomainName}\\{Environment.UserName}");
+            sw.WriteLine($"Computer: {Environment.MachineName}");
+            sw.WriteLine($"Runtime: {RuntimeInformation.FrameworkDescription}");
+            sw.WriteLine($"CPU Cores: {Environment.ProcessorCount}");
+            sw.WriteLine();
+            sw.WriteLine("=== SCOPE ===");
+            sw.WriteLine($"Files visited: {State.Stats.FilesVisited}");
+            sw.WriteLine($"Files scanned: {State.Stats.FilesScanned}");
+            sw.WriteLine($"Files failed: {State.Stats.FilesFailed}");
+            sw.WriteLine($"Lines scanned: {State.Stats.LinesScanned}");
+            sw.WriteLine($"Bytes scanned: {State.Stats.BytesScanned:N0}");
+            sw.WriteLine();
+            sw.WriteLine("=== SUMMARY ===");
+            sw.WriteLine($"Total findings: {a.AllFindings.Count}");
+            foreach (Severity s in Enum.GetValues(typeof(Severity)))
+                sw.WriteLine($"  {s}: {SevCount(a.SevSummary, s)}");
+            sw.WriteLine();
+            if (a.TopRisk.Count > 0)
+            {
+                sw.WriteLine("=== TOP RISK FILES ===");
+                int r = 1;
+                foreach (var f in a.TopRisk) sw.WriteLine($"  {r++,2}. [Score:{f.RiskScore,4}] {f.Path} (C:{f.Critical} H:{f.High} M:{f.Medium} L:{f.Low} I:{f.Info})");
+                sw.WriteLine();
+            }
+            if (a.Duplicates.Count > 0)
+            {
+                sw.WriteLine("=== DUPLICATE SECRETS ===");
+                foreach (var d in a.Duplicates)
+                {
+                    sw.WriteLine($"  [{d.Category}] {d.Value}");
+                    foreach (var loc in d.Locations) sw.WriteLine($"    - {loc}");
+                }
+                sw.WriteLine();
+            }
+            if (a.Decoded.Count > 0)
+            {
+                sw.WriteLine("=== DECODED JWT / BASE64 ===");
+                foreach (var t in a.Decoded.Take(20)) sw.WriteLine($"  {t.File}:{t.Line} ({t.Type}) => {Trunc(t.Decoded, 500)}");
+                sw.WriteLine();
+            }
+            sw.WriteLine("=== RULES WITH HITS ===");
+            foreach (var r in a.RulesSummary.Where(x => x.Hits > 0))
+                sw.WriteLine($"  {r.RuleId,-10} {r.Sev,-10} hits={r.Hits,5}  {r.Title}");
+            sw.WriteLine();
+            sw.WriteLine("=== FINDINGS ===");
+            foreach (var f in a.AllFindings.OrderByDescending(x => x.Severity).ThenBy(x => x.RuleId))
+            {
+                sw.WriteLine($"[{f.Severity.ToString().ToUpper(),-8}] {f.RuleId,-10} {f.Title}");
+                if (f.File != null) sw.WriteLine($"  File: {f.File}:{f.Line}");
+                sw.WriteLine($"  Evidence: {f.Evidence}");
+                if (!string.IsNullOrEmpty(f.Cwe)) sw.WriteLine($"  CWE: {f.Cwe}  OWASP: {f.Owasp}  Confidence: {f.Confidence}");
+                if (!string.IsNullOrEmpty(f.Remediation)) sw.WriteLine($"  Fix: {f.Remediation}");
+                sw.WriteLine();
+            }
+        }
+
+        public static void WriteCsv(string path, ReportAnalysis a)
+        {
+            using var sw = new StreamWriter(path, false, new UTF8Encoding(true));
+            sw.WriteLine("Severity,RuleId,Title,Category,Target,File,Line,Evidence,CWE,OWASP,Confidence,Remediation");
+            foreach (var f in a.AllFindings.OrderByDescending(x => x.Severity))
+                sw.WriteLine(string.Join(",", Esc(f.Severity.ToString()), Esc(f.RuleId), Esc(f.Title), Esc(f.Category),
+                    Esc(f.Target), Esc(f.File ?? ""), f.Line?.ToString() ?? "", Esc(f.Evidence),
+                    Esc(f.Cwe ?? ""), Esc(f.Owasp ?? ""), Esc(f.Confidence), Esc(f.Remediation)));
+        }
+
+        public static void WriteJson(string path, ReportAnalysis a)
+        {
+            var payload = new
+            {
+                meta = new { tool = "ConfigScanner", version = "5.0", generated = DateTime.Now, durationSec = (State.ScanEnd - State.ScanStart).TotalSeconds, isAdmin = State.IsAdmin },
+                system = new
+                {
+                    computer = Environment.MachineName,
+                    user = Environment.UserName,
+                    domain = Environment.UserDomainName,
+                    os = State.Host.Os.Caption,
+                    build = State.Host.Os.Build,
+                    ubr = State.Host.Os.Ubr,
+                    arch = State.Host.Os.Arch,
+                    runtime = RuntimeInformation.FrameworkDescription,
+                    cores = Environment.ProcessorCount
+                },
+                stats = new
+                {
+                    visited = State.Stats.FilesVisited,
+                    scanned = State.Stats.FilesScanned,
+                    failed = State.Stats.FilesFailed,
+                    lines = State.Stats.LinesScanned,
+                    bytes = State.Stats.BytesScanned
+                },
+                summary = new
+                {
+                    total = a.AllFindings.Count,
+                    critical = SevCount(a.SevSummary, Severity.Critical),
+                    high = SevCount(a.SevSummary, Severity.High),
+                    medium = SevCount(a.SevSummary, Severity.Medium),
+                    low = SevCount(a.SevSummary, Severity.Low),
+                    info = SevCount(a.SevSummary, Severity.Info)
+                },
+                topRisk = a.TopRisk.Select(f => new { f.Path, f.RiskScore, f.Critical, f.High, f.Medium, f.Low, f.Info }),
+                duplicates = a.Duplicates.Select(d => new { d.Category, d.Value, d.Locations }),
+                decoded = a.Decoded.Select(t => new { t.File, t.Line, t.Type, t.Decoded }),
+                ruleSummary = a.RulesSummary.Select(r => new { r.RuleId, r.Title, r.Category, severity = r.Sev.ToString(), r.Cwe, r.Owasp, r.Hits }),
+                findings = a.AllFindings.OrderByDescending(x => x.Severity).Select(f => new {
+                    severity = f.Severity.ToString(),
+                    f.RuleId,
+                    f.Title,
+                    f.Category,
+                    f.Target,
+                    f.File,
+                    f.Line,
+                    f.Evidence,
+                    f.Cwe,
+                    f.Owasp,
+                    f.Confidence,
+                    f.Remediation
+                }),
+            };
+            File.WriteAllText(path, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+        }
+
+        public static void WriteHtml(string path, ReportAnalysis a)
+        {
+            using var sw = new StreamWriter(path, false, Encoding.UTF8);
+            sw.WriteLine("<!DOCTYPE html><html><head><meta charset='utf-8'><title>ConfigScanner v5.0</title>");
+            sw.WriteLine("<style>body{font-family:Segoe UI,Arial;margin:20px;background:#f5f6f8;color:#222}h1{color:#1a237e}h2{background:#1a237e;color:#fff;padding:10px;border-radius:4px}.stat{background:#fff;padding:10px 16px;border-radius:6px;display:inline-block;margin:4px;box-shadow:0 1px 3px rgba(0,0,0,.1)}table{width:100%;border-collapse:collapse;background:#fff}th{background:#283593;color:#fff;padding:8px;text-align:left}td{padding:6px;border-bottom:1px solid #e6e6e6;font-size:13px}code{background:#f0f0f0;padding:1px 4px;border-radius:3px}.CRITICAL{color:#b71c1c;font-weight:bold}.HIGH{color:#e65100;font-weight:bold}.MEDIUM{color:#f57f17}.LOW{color:#33691e}</style>");
+            sw.WriteLine("</head><body>");
+            sw.WriteLine($"<h1>ConfigScanner v5.0</h1><p>Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss} | Duration: {(State.ScanEnd - State.ScanStart).TotalSeconds:0.0}s | Admin: {State.IsAdmin}</p>");
+            sw.WriteLine("<h2>Summary</h2>");
+            foreach (Severity s in Enum.GetValues(typeof(Severity)))
+                sw.WriteLine($"<div class='stat'><b>{SevCount(a.SevSummary, s)}</b><br>{s}</div>");
+            sw.WriteLine($"<div class='stat'><b>{a.AllFindings.Count}</b><br>Total</div>");
+            sw.WriteLine("<h2>Findings</h2><table><tr><th>Severity</th><th>Rule</th><th>Title</th><th>File</th><th>Evidence</th><th>CWE</th></tr>");
+            foreach (var f in a.AllFindings.OrderByDescending(x => x.Severity))
+                sw.WriteLine($"<tr><td class='{f.Severity}'>{f.Severity}</td><td>{H(f.RuleId)}</td><td>{H(f.Title)}</td><td><code>{H(f.File ?? "")}:{f.Line}</code></td><td><code>{H(Trunc(f.Evidence, 200))}</code></td><td>{H(f.Cwe ?? "")}</td></tr>");
+            sw.WriteLine("</table></body></html>");
+        }
+
+        public static void WriteSarif(string path, ReportAnalysis a)
+        {
+            var rules = a.AllFindings.Select(f => new { id = f.RuleId, name = f.Title }).GroupBy(x => x.id).Select(g => g.First()).ToList();
+            var payload = new
+            {
+                version = "2.1.0",
+                schema = "https://json.schemastore.org/sarif-2.1.0.json",
+                runs = new[] { new {
+                    tool = new { driver = new { name = "ConfigScanner", version = "5.0.0",
+                        rules = rules.Select(r => new { id = r.id, shortDescription = new { text = r.name } }) } },
+                    results = a.AllFindings.OrderByDescending(f => f.Severity).Select(f => new {
+                        ruleId = f.RuleId,
+                        level = f.Severity switch { Severity.Critical or Severity.High => "error", Severity.Medium => "warning", _ => "note" },
+                        message = new { text = $"{f.Title} | {Trunc(f.Evidence, 200)}" },
+                        locations = f.File != null ? new[] { new { physicalLocation = new { artifactLocation = new { uri = f.File }, region = new { startLine = f.Line ?? 1 } } } } : Array.Empty<object>(),
+                    }),
+                } },
+            };
+            File.WriteAllText(path, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+        }
+
+        // ============================================================
+        //  EXCEL (multi-sheet — v5.2) — 25 sheets
+        // ============================================================
+        public static void WriteExcel(string path, ReportAnalysis a)
+        {
+            using var wb = new XLWorkbook();
+
+            AddSheetSummary(wb, a);
+            AddSheetSystem(wb, a);
+            AddSheetScope(wb, a);
+            AddSheetStats(wb, a);
+            AddSheetErrors(wb, a);
+            AddSheetTopRisk(wb, a);
+            AddSheetDuplicates(wb, a);
+            AddSheetRecent(wb, a);
+            AddSheetStale(wb, a);
+            AddSheetAgeHistogram(wb, a);
+            AddSheetDecoded(wb, a);
+            AddSheetArtifacts(wb, a);
+            AddSheetRules(wb, a);
+            AddSheetHostSecurity(wb);
+            AddSheetHostServices(wb);
+            AddSheetHostCertificates(wb);
+            AddSheetHostHotfixes(wb);
+            AddSheetHostDotNet(wb);
+            AddSheetFirewallProfiles(wb);
+            AddSheetFirewallRules(wb);
+            AddSheetListeners(wb);
+            AddSheetIisSites(wb);
+            AddSheetIisAppPools(wb);
+            AddSheetPe(wb, a);
+            AddSheetFindings(wb, a);
+
+            wb.SaveAs(path);
+        }
+
+        private static void StyleHeader(IXLWorksheet ws, int row, int colCount)
+        {
+            var range = ws.Range(row, 1, row, colCount);
+            range.Style.Font.Bold = true;
+            range.Style.Fill.BackgroundColor = XLColor.FromHtml("#283593");
+            range.Style.Font.FontColor = XLColor.White;
+        }
+
+        private static void SevColor(IXLCell cell, Severity s)
+        {
+            switch (s)
+            {
+                case Severity.Critical: cell.Style.Font.FontColor = XLColor.FromHtml("#b71c1c"); cell.Style.Font.Bold = true; break;
+                case Severity.High: cell.Style.Font.FontColor = XLColor.FromHtml("#e65100"); cell.Style.Font.Bold = true; break;
+                case Severity.Medium: cell.Style.Font.FontColor = XLColor.FromHtml("#f57f17"); break;
+                case Severity.Low: cell.Style.Font.FontColor = XLColor.FromHtml("#33691e"); break;
+                case Severity.Info: cell.Style.Font.FontColor = XLColor.FromHtml("#555555"); break;
+            }
+        }
+
+        private static void AddSheetSummary(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("Summary");
+            int r = 1;
+            ws.Cell(r, 1).Value = "ConfigScanner v5.1 — Scan Report";
+            ws.Cell(r, 1).Style.Font.Bold = true; ws.Cell(r, 1).Style.Font.FontSize = 18;
+            r += 2;
+
+            ws.Cell(r, 1).Value = "Generated"; ws.Cell(r, 2).Value = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"); r++;
+            ws.Cell(r, 1).Value = "Duration (s)"; ws.Cell(r, 2).Value = (State.ScanEnd - State.ScanStart).TotalSeconds; r++;
+            ws.Cell(r, 1).Value = "Computer"; ws.Cell(r, 2).Value = Environment.MachineName; r++;
+            ws.Cell(r, 1).Value = "User"; ws.Cell(r, 2).Value = $"{Environment.UserDomainName}\\{Environment.UserName}"; r++;
+            ws.Cell(r, 1).Value = "Administrator"; ws.Cell(r, 2).Value = State.IsAdmin; r += 2;
+
+            ws.Cell(r, 1).Value = "Overall Summary";
+            ws.Cell(r, 1).Style.Font.Bold = true; ws.Cell(r, 1).Style.Font.FontSize = 14; r++;
+            ws.Cell(r, 1).Value = "Total Findings"; ws.Cell(r, 2).Value = a.AllFindings.Count; ws.Cell(r, 2).Style.Font.Bold = true; r++;
+            foreach (var sev in new[] { Severity.Critical, Severity.High, Severity.Medium, Severity.Low, Severity.Info })
+            {
+                ws.Cell(r, 1).Value = sev.ToString();
+                ws.Cell(r, 2).Value = SevCount(a.SevSummary, sev);
+                SevColor(ws.Cell(r, 1), sev); SevColor(ws.Cell(r, 2), sev);
+                r++;
+            }
+            r++;
+
+            ws.Cell(r, 1).Value = "Summary by Drive";
+            ws.Cell(r, 1).Style.Font.Bold = true; ws.Cell(r, 1).Style.Font.FontSize = 14; r++;
+            ws.Cell(r, 1).Value = "Drive"; ws.Cell(r, 2).Value = "Total";
+            ws.Cell(r, 3).Value = "Critical"; ws.Cell(r, 4).Value = "High";
+            ws.Cell(r, 5).Value = "Medium"; ws.Cell(r, 6).Value = "Low"; ws.Cell(r, 7).Value = "Info";
+            StyleHeader(ws, r, 7); r++;
+            foreach (var g in a.AllFindings
+                .GroupBy(f => DriveOf(f.File ?? ""))
+                .OrderBy(g => g.Key))
+            {
+                ws.Cell(r, 1).Value = g.Key;
+                ws.Cell(r, 2).Value = g.Count();
+                ws.Cell(r, 3).Value = g.Count(f => f.Severity == Severity.Critical);
+                ws.Cell(r, 4).Value = g.Count(f => f.Severity == Severity.High);
+                ws.Cell(r, 5).Value = g.Count(f => f.Severity == Severity.Medium);
+                ws.Cell(r, 6).Value = g.Count(f => f.Severity == Severity.Low);
+                ws.Cell(r, 7).Value = g.Count(f => f.Severity == Severity.Info);
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static string DriveOf(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "OTHER";
+            if (State.FileToDrive.TryGetValue(path, out var d)) return d;
+            try { var r = Path.GetPathRoot(path); return string.IsNullOrEmpty(r) ? "OTHER" : r.TrimEnd('\\', '/') + "\\"; } catch { return "OTHER"; }
+        }
+
+        private static void AddSheetSystem(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("1.1 System");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Field"; ws.Cell(r, 2).Value = "Value";
+            StyleHeader(ws, r, 2); r++;
+            void Row(string k, object v) { ws.Cell(r, 1).Value = k; ws.Cell(r, 2).Value = XLCellValue.FromObject(v ?? ""); r++; }
+            Row("Computer Name", Environment.MachineName);
+            Row("User", Environment.UserName);
+            Row("Domain", Environment.UserDomainName);
+            Row("OS", State.Host.Os.Caption);
+            Row("OS Version", State.Host.Os.Version);
+            Row("OS Build", $"{State.Host.Os.Build}.{State.Host.Os.Ubr}");
+            Row("OS Edition", State.Host.Os.Edition ?? "");
+            Row("Architecture", State.Host.Os.Arch);
+            Row("Runtime", RuntimeInformation.FrameworkDescription);
+            Row("CPU Cores", Environment.ProcessorCount);
+            Row("Is Administrator", State.IsAdmin);
+            Row("Timezone", TimeZoneInfo.Local.DisplayName);
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetScope(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("1.2 Scope");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Field"; ws.Cell(r, 2).Value = "Value";
+            StyleHeader(ws, r, 2); r++;
+            void Row(string k, object v) { ws.Cell(r, 1).Value = k; ws.Cell(r, 2).Value = XLCellValue.FromObject(v ?? ""); r++; }
+            Row("Start", State.ScanStart.ToString("yyyy-MM-dd HH:mm:ss"));
+            Row("End", State.ScanEnd.ToString("yyyy-MM-dd HH:mm:ss"));
+            Row("Duration (s)", (State.ScanEnd - State.ScanStart).TotalSeconds);
+            Row("Rules Active", RuleCatalog.Rules.Count(kv => kv.Value.Enabled));
+            r++;
+            ws.Cell(r, 1).Value = "Drives scanned:";
+            ws.Cell(r, 1).Style.Font.Bold = true; r++;
+            var drives = State.FileToDrive.Values.Distinct().OrderBy(x => x).ToList();
+            foreach (var d in drives) { ws.Cell(r, 1).Value = d; r++; }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetStats(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("1.4 Stats");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Metric"; ws.Cell(r, 2).Value = "Value";
+            StyleHeader(ws, r, 2); r++;
+            void Row(string k, object v) { ws.Cell(r, 1).Value = k; ws.Cell(r, 2).Value = XLCellValue.FromObject(v ?? ""); r++; }
+            Row("Files Visited", State.Stats.FilesVisited);
+            Row("Files Scanned", State.Stats.FilesScanned);
+            Row("Files Failed", State.Stats.FilesFailed);
+            Row("Lines Scanned", State.Stats.LinesScanned);
+            Row("Bytes Scanned", State.Stats.BytesScanned);
+            ws.Cell(r - 1, 2).Style.NumberFormat.Format = "#,##0";
+            Row("Total Findings", a.AllFindings.Count);
+            Row("Files with Findings", a.Files.Count);
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetErrors(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("1.3 Errors");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Type"; ws.Cell(r, 2).Value = "Path";
+            StyleHeader(ws, r, 2); r++;
+            foreach (var p in State.Errors.AccessDenied) { ws.Cell(r, 1).Value = "AccessDenied"; ws.Cell(r, 2).Value = p; r++; }
+            foreach (var p in State.Errors.FileLocked) { ws.Cell(r, 1).Value = "FileLocked"; ws.Cell(r, 2).Value = p; r++; }
+            foreach (var p in State.Errors.TooLarge) { ws.Cell(r, 1).Value = "TooLarge"; ws.Cell(r, 2).Value = p; r++; }
+            if (State.Errors.ReparseSkipped > 0) { ws.Cell(r, 1).Value = "Reparse"; ws.Cell(r, 2).Value = $"{State.Errors.ReparseSkipped} dirs skipped"; r++; }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetTopRisk(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("2.1 Top Risk");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Rank"; ws.Cell(r, 2).Value = "Score"; ws.Cell(r, 3).Value = "File";
+            ws.Cell(r, 4).Value = "Critical"; ws.Cell(r, 5).Value = "High";
+            ws.Cell(r, 6).Value = "Medium"; ws.Cell(r, 7).Value = "Low"; ws.Cell(r, 8).Value = "Info";
+            StyleHeader(ws, r, 8); r++;
+            int rank = 1;
+            foreach (var f in a.TopRisk)
+            {
+                ws.Cell(r, 1).Value = rank++;
+                ws.Cell(r, 2).Value = f.RiskScore; ws.Cell(r, 2).Style.Font.Bold = true;
+                ws.Cell(r, 3).Value = f.Path;
+                ws.Cell(r, 4).Value = f.Critical; SevColor(ws.Cell(r, 4), Severity.Critical);
+                ws.Cell(r, 5).Value = f.High; SevColor(ws.Cell(r, 5), Severity.High);
+                ws.Cell(r, 6).Value = f.Medium; SevColor(ws.Cell(r, 6), Severity.Medium);
+                ws.Cell(r, 7).Value = f.Low; SevColor(ws.Cell(r, 7), Severity.Low);
+                ws.Cell(r, 8).Value = f.Info; SevColor(ws.Cell(r, 8), Severity.Info);
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(3).Width = Math.Min(80, ws.Column(3).Width); } catch { }
+        }
+
+        private static void AddSheetDuplicates(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("2.2 Duplicates");
+            int r = 1;
+            ws.Cell(r, 1).Value = "RuleId"; ws.Cell(r, 2).Value = "Value"; ws.Cell(r, 3).Value = "Location"; ws.Cell(r, 4).Value = "Count";
+            StyleHeader(ws, r, 4); r++;
+            foreach (var d in a.Duplicates)
+            {
+                for (int i = 0; i < d.Locations.Count; i++)
+                {
+                    ws.Cell(r, 1).Value = i == 0 ? d.Category : "";
+                    ws.Cell(r, 2).Value = i == 0 ? d.Value : "";
+                    ws.Cell(r, 3).Value = d.Locations[i];
+                    ws.Cell(r, 4).Value = i == 0 ? d.Locations.Count : 0;
+                    r++;
+                }
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(2).Width = Math.Min(60, ws.Column(2).Width); ws.Column(3).Width = Math.Min(80, ws.Column(3).Width); } catch { }
+        }
+
+        private static void AddSheetRecent(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("2.3 Recent");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Modified"; ws.Cell(r, 2).Value = "Days Ago"; ws.Cell(r, 3).Value = "Score"; ws.Cell(r, 4).Value = "File";
+            StyleHeader(ws, r, 4); r++;
+            foreach (var f in a.RecentFiles)
+            {
+                ws.Cell(r, 1).Value = f.Modified.ToString("yyyy-MM-dd HH:mm");
+                ws.Cell(r, 2).Value = (DateTime.Now - f.Modified).Days;
+                ws.Cell(r, 3).Value = f.RiskScore;
+                ws.Cell(r, 4).Value = f.Path;
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(4).Width = Math.Min(80, ws.Column(4).Width); } catch { }
+        }
+
+        private static void AddSheetStale(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("2.4 Stale");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Modified"; ws.Cell(r, 2).Value = "Days Old"; ws.Cell(r, 3).Value = "Score"; ws.Cell(r, 4).Value = "File";
+            StyleHeader(ws, r, 4); r++;
+            foreach (var f in a.StaleFiles)
+            {
+                ws.Cell(r, 1).Value = f.Modified.ToString("yyyy-MM-dd");
+                ws.Cell(r, 2).Value = (DateTime.Now - f.Modified).Days;
+                ws.Cell(r, 3).Value = f.RiskScore;
+                ws.Cell(r, 4).Value = f.Path;
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(4).Width = Math.Min(80, ws.Column(4).Width); } catch { }
+        }
+
+        private static void AddSheetAgeHistogram(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("2.5 Age Histogram");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Age Range"; ws.Cell(r, 2).Value = "Files"; ws.Cell(r, 3).Value = "Chart";
+            StyleHeader(ws, r, 3); r++;
+            int maxC = a.AgeHistogram.Values.DefaultIfEmpty(0).Max();
+            foreach (var kv in a.AgeHistogram)
+            {
+                ws.Cell(r, 1).Value = kv.Key;
+                ws.Cell(r, 2).Value = kv.Value;
+                int bars = maxC > 0 ? (int)((double)kv.Value / maxC * 30) : 0;
+                ws.Cell(r, 3).Value = new string('█', bars);
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetDecoded(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("2.6 Decoded");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Type"; ws.Cell(r, 2).Value = "File"; ws.Cell(r, 3).Value = "Line";
+            ws.Cell(r, 4).Value = "Original"; ws.Cell(r, 5).Value = "Decoded";
+            StyleHeader(ws, r, 5); r++;
+            foreach (var t in a.Decoded)
+            {
+                ws.Cell(r, 1).Value = t.Type;
+                ws.Cell(r, 2).Value = t.File;
+                ws.Cell(r, 3).Value = t.Line;
+                ws.Cell(r, 4).Value = t.Original;
+                ws.Cell(r, 5).Value = t.Decoded;
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(2).Width = Math.Min(60, ws.Column(2).Width); ws.Column(4).Width = Math.Min(60, ws.Column(4).Width); ws.Column(5).Width = Math.Min(80, ws.Column(5).Width); } catch { }
+        }
+
+        private static void AddSheetArtifacts(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("2.7 Artifacts");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Type"; ws.Cell(r, 2).Value = "Path"; ws.Cell(r, 3).Value = "Size"; ws.Cell(r, 4).Value = "Modified";
+            StyleHeader(ws, r, 4); r++;
+            foreach (var s in a.Artifacts.OrderBy(x => x.Path))
+            {
+                ws.Cell(r, 1).Value = s.Description;
+                ws.Cell(r, 2).Value = s.Path;
+                ws.Cell(r, 3).Value = s.Size;
+                ws.Cell(r, 4).Value = s.Modified.ToString("yyyy-MM-dd");
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(2).Width = Math.Min(80, ws.Column(2).Width); } catch { }
+        }
+
+        private static void AddSheetRules(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("3.1 Rules");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Rule"; ws.Cell(r, 2).Value = "Title"; ws.Cell(r, 3).Value = "Severity";
+            ws.Cell(r, 4).Value = "Category"; ws.Cell(r, 5).Value = "CWE"; ws.Cell(r, 6).Value = "OWASP";
+            ws.Cell(r, 7).Value = "Hits"; ws.Cell(r, 8).Value = "Remediation";
+            StyleHeader(ws, r, 8); r++;
+            foreach (var rule in a.RulesSummary)
+            {
+                ws.Cell(r, 1).Value = rule.RuleId;
+                ws.Cell(r, 2).Value = rule.Title;
+                ws.Cell(r, 3).Value = rule.Sev.ToString(); SevColor(ws.Cell(r, 3), rule.Sev);
+                ws.Cell(r, 4).Value = rule.Category;
+                ws.Cell(r, 5).Value = rule.Cwe ?? "";
+                ws.Cell(r, 6).Value = rule.Owasp ?? "";
+                ws.Cell(r, 7).Value = rule.Hits;
+                ws.Cell(r, 8).Value = rule.Remediation ?? "";
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(2).Width = Math.Min(50, ws.Column(2).Width); ws.Column(8).Width = Math.Min(80, ws.Column(8).Width); } catch { }
+        }
+
+        // ─────── HOST ───────
+        private static void AddSheetHostSecurity(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("Host Security");
+            var s = State.Host.Security;
+            int r = 1;
+            ws.Cell(r, 1).Value = "Setting"; ws.Cell(r, 2).Value = "Value";
+            StyleHeader(ws, r, 2); r++;
+            void Row(string k, object? v) { ws.Cell(r, 1).Value = k; ws.Cell(r, 2).Value = v switch { null => "(not set)", bool b => b, _ => XLCellValue.FromObject(v) }; r++; }
+            Row("SMB1 Explicit (0=off, 1=on)", s.Smb1Explicit);
+            Row("RDP Enabled", s.RdpEnabled);
+            Row("RDP NLA", s.RdpNla);
+            Row("RDP Port", s.RdpPort);
+            Row("UAC Enabled", s.UacEnabled);
+            Row("Defender Realtime Disabled By Policy", s.DefenderRealtimeDisabledByPolicy);
+            Row("AutoAdminLogon", s.AutoAdminLogon);
+            Row("DefaultPassword Present", s.DefaultPasswordPresent);
+            r++;
+            ws.Cell(r, 1).Value = "TLS Protocols"; ws.Cell(r, 1).Style.Font.Bold = true; r++;
+            ws.Cell(r, 1).Value = "Protocol"; ws.Cell(r, 2).Value = "Server Enabled (explicit)";
+            ws.Cell(r, 3).Value = "DisabledByDefault (explicit)"; ws.Cell(r, 4).Value = "Effectively Enabled";
+            StyleHeader(ws, r, 4); r++;
+            foreach (var t in s.Tls)
+            {
+                ws.Cell(r, 1).Value = t.Protocol;
+                ws.Cell(r, 2).Value = t.Enabled?.ToString() ?? "(not set)";
+                ws.Cell(r, 3).Value = t.DisabledByDefault?.ToString() ?? "(not set)";
+                ws.Cell(r, 4).Value = t.EffectivelyEnabled;
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetHostServices(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("Host Services");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Name"; ws.Cell(r, 2).Value = "Display Name"; ws.Cell(r, 3).Value = "State";
+            ws.Cell(r, 4).Value = "Start Mode"; ws.Cell(r, 5).Value = "Account"; ws.Cell(r, 6).Value = "Path";
+            ws.Cell(r, 7).Value = "Windows Component";
+            StyleHeader(ws, r, 7); r++;
+            foreach (var svc in State.Host.Services)
+            {
+                ws.Cell(r, 1).Value = svc.Name;
+                ws.Cell(r, 2).Value = svc.DisplayName;
+                ws.Cell(r, 3).Value = svc.State;
+                ws.Cell(r, 4).Value = svc.StartMode;
+                ws.Cell(r, 5).Value = svc.Account;
+                ws.Cell(r, 6).Value = svc.Path;
+                ws.Cell(r, 7).Value = svc.IsWindowsComponent;
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(6).Width = Math.Min(80, ws.Column(6).Width); } catch { }
+        }
+
+        private static void AddSheetHostCertificates(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("Host Certificates");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Store"; ws.Cell(r, 2).Value = "Subject"; ws.Cell(r, 3).Value = "Issuer";
+            ws.Cell(r, 4).Value = "Thumbprint"; ws.Cell(r, 5).Value = "Not Before"; ws.Cell(r, 6).Value = "Not After";
+            ws.Cell(r, 7).Value = "Signature"; ws.Cell(r, 8).Value = "Key Algorithm"; ws.Cell(r, 9).Value = "Key Size";
+            ws.Cell(r, 10).Value = "Has Private Key"; ws.Cell(r, 11).Value = "DNS Names";
+            StyleHeader(ws, r, 11); r++;
+            foreach (var c in State.Host.Certificates)
+            {
+                ws.Cell(r, 1).Value = c.Store;
+                ws.Cell(r, 2).Value = c.Subject;
+                ws.Cell(r, 3).Value = c.Issuer;
+                ws.Cell(r, 4).Value = c.Thumbprint;
+                ws.Cell(r, 5).Value = c.NotBefore.ToString("yyyy-MM-dd");
+                ws.Cell(r, 6).Value = c.NotAfter.ToString("yyyy-MM-dd");
+                ws.Cell(r, 7).Value = c.SignatureAlgorithm;
+                ws.Cell(r, 8).Value = c.KeyAlgorithm;
+                ws.Cell(r, 9).Value = c.KeySize;
+                ws.Cell(r, 10).Value = c.HasPrivateKey;
+                ws.Cell(r, 11).Value = string.Join(", ", c.DnsNames);
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetHostHotfixes(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("Host Hotfixes");
+            int r = 1;
+            ws.Cell(r, 1).Value = "ID"; ws.Cell(r, 2).Value = "Description"; ws.Cell(r, 3).Value = "Installed On";
+            StyleHeader(ws, r, 3); r++;
+            foreach (var h in State.Host.Hotfixes)
+            {
+                ws.Cell(r, 1).Value = h.Id;
+                ws.Cell(r, 2).Value = h.Description ?? "";
+                ws.Cell(r, 3).Value = h.InstalledOn?.ToString("yyyy-MM-dd") ?? "";
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetHostDotNet(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("Host .NET");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Name"; ws.Cell(r, 2).Value = "Version"; ws.Cell(r, 3).Value = "Path";
+            StyleHeader(ws, r, 3); r++;
+            foreach (var d in State.Host.DotNetRuntimes)
+            {
+                ws.Cell(r, 1).Value = d.Name;
+                ws.Cell(r, 2).Value = d.Version;
+                ws.Cell(r, 3).Value = d.Path;
+                r++;
+            }
+            r++;
+            ws.Cell(r, 1).Value = ".NET Framework Version"; ws.Cell(r, 2).Value = State.Host.DotNetFrameworkVersion ?? "(unknown)"; r++;
+            ws.Cell(r, 1).Value = ".NET Framework Release"; ws.Cell(r, 2).Value = State.Host.DotNetFrameworkRelease?.ToString() ?? "(unknown)";
+            ws.Columns().AdjustToContents();
+        }
+
+        // ─────── NETWORK ───────
+        private static void AddSheetFirewallProfiles(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("FW Profiles");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Name"; ws.Cell(r, 2).Value = "Enabled";
+            ws.Cell(r, 3).Value = "Default Inbound"; ws.Cell(r, 4).Value = "Default Outbound";
+            StyleHeader(ws, r, 4); r++;
+            foreach (var p in State.Network.Profiles)
+            {
+                ws.Cell(r, 1).Value = p.Name;
+                ws.Cell(r, 2).Value = p.Enabled?.ToString() ?? "";
+                ws.Cell(r, 3).Value = p.DefaultInbound ?? "";
+                ws.Cell(r, 4).Value = p.DefaultOutbound ?? "";
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetFirewallRules(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("FW Rules");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Name"; ws.Cell(r, 2).Value = "Enabled"; ws.Cell(r, 3).Value = "Direction";
+            ws.Cell(r, 4).Value = "Action"; ws.Cell(r, 5).Value = "Protocol"; ws.Cell(r, 6).Value = "Local Ports";
+            ws.Cell(r, 7).Value = "Remote Ports"; ws.Cell(r, 8).Value = "Remote Addresses";
+            ws.Cell(r, 9).Value = "Program"; ws.Cell(r, 10).Value = "Service";
+            ws.Cell(r, 11).Value = "Profiles"; ws.Cell(r, 12).Value = "Source";
+            StyleHeader(ws, r, 12); r++;
+            foreach (var f in State.Network.Rules)
+            {
+                ws.Cell(r, 1).Value = f.Name;
+                ws.Cell(r, 2).Value = f.Enabled;
+                ws.Cell(r, 3).Value = f.Direction;
+                ws.Cell(r, 4).Value = f.Action;
+                ws.Cell(r, 5).Value = f.Protocol;
+                ws.Cell(r, 6).Value = string.Join(", ", f.LocalPorts);
+                ws.Cell(r, 7).Value = string.Join(", ", f.RemotePorts);
+                ws.Cell(r, 8).Value = string.Join(", ", f.RemoteAddresses);
+                ws.Cell(r, 9).Value = f.Program ?? "";
+                ws.Cell(r, 10).Value = f.Service ?? "";
+                ws.Cell(r, 11).Value = string.Join(", ", f.Profiles);
+                ws.Cell(r, 12).Value = f.Source;
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetListeners(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("Listeners");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Protocol"; ws.Cell(r, 2).Value = "Address"; ws.Cell(r, 3).Value = "Port";
+            ws.Cell(r, 4).Value = "Scope"; ws.Cell(r, 5).Value = "Verdict"; ws.Cell(r, 6).Value = "Reachable From";
+            ws.Cell(r, 7).Value = "Matched Rules";
+            StyleHeader(ws, r, 7); r++;
+            foreach (var l in State.Network.Listeners)
+            {
+                ws.Cell(r, 1).Value = l.Protocol;
+                ws.Cell(r, 2).Value = l.Address;
+                ws.Cell(r, 3).Value = l.Port;
+                ws.Cell(r, 4).Value = l.Scope;
+                ws.Cell(r, 5).Value = l.Verdict ?? "";
+                ws.Cell(r, 6).Value = l.ReachableFrom ?? "";
+                ws.Cell(r, 7).Value = string.Join(", ", l.MatchedRules);
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        // ─────── IIS ───────
+        private static void AddSheetIisSites(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("IIS Sites");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Site"; ws.Cell(r, 2).Value = "ID"; ws.Cell(r, 3).Value = "Protocol";
+            ws.Cell(r, 4).Value = "Address"; ws.Cell(r, 5).Value = "Port"; ws.Cell(r, 6).Value = "Host";
+            ws.Cell(r, 7).Value = "Log Directory"; ws.Cell(r, 8).Value = "Log Enabled"; ws.Cell(r, 9).Value = "Auth Enabled";
+            StyleHeader(ws, r, 9); r++;
+            foreach (var s in State.Iis.Sites)
+            {
+                foreach (var b in s.Bindings)
+                {
+                    ws.Cell(r, 1).Value = s.Name;
+                    ws.Cell(r, 2).Value = s.Id;
+                    ws.Cell(r, 3).Value = b.Protocol;
+                    ws.Cell(r, 4).Value = b.Address;
+                    ws.Cell(r, 5).Value = b.Port;
+                    ws.Cell(r, 6).Value = b.Host;
+                    ws.Cell(r, 7).Value = s.LogDirectory ?? "";
+                    ws.Cell(r, 8).Value = s.LogEnabled;
+                    ws.Cell(r, 9).Value = string.Join(", ", s.Authentication.Where(kv => kv.Value).Select(kv => kv.Key.Replace("Authentication", "")));
+                    r++;
+                }
+            }
+            ws.Columns().AdjustToContents();
+        }
+
+        private static void AddSheetIisAppPools(IXLWorkbook wb)
+        {
+            var ws = wb.Worksheets.Add("IIS AppPools");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Name"; ws.Cell(r, 2).Value = "CLR"; ws.Cell(r, 3).Value = "Pipeline";
+            ws.Cell(r, 4).Value = "32-bit"; ws.Cell(r, 5).Value = "Identity Type"; ws.Cell(r, 6).Value = "User Name";
+            ws.Cell(r, 7).Value = "Start Mode"; ws.Cell(r, 8).Value = "Env Vars";
+            StyleHeader(ws, r, 8); r++;
+            foreach (var p in State.Iis.AppPools)
+            {
+                ws.Cell(r, 1).Value = p.Name;
+                ws.Cell(r, 2).Value = p.ManagedRuntimeVersion ?? "";
+                ws.Cell(r, 3).Value = p.PipelineMode ?? "";
+                ws.Cell(r, 4).Value = p.Enable32Bit;
+                ws.Cell(r, 5).Value = p.IdentityType;
+                ws.Cell(r, 6).Value = p.UserName ?? "";
+                ws.Cell(r, 7).Value = p.StartMode ?? "";
+                ws.Cell(r, 8).Value = string.Join(" | ", p.EnvVars.Select(e => $"{e.Name}={e.ValueMasked}"));
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(8).Width = Math.Min(80, ws.Column(8).Width); } catch { }
+        }
+
+        // ─────── PE ───────
+        private static void AddSheetPe(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("PE Inventory");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Company"; ws.Cell(r, 2).Value = "Product";
+            ws.Cell(r, 3).Value = "File Version"; ws.Cell(r, 4).Value = "Product Version";
+            ws.Cell(r, 5).Value = ".NET Version"; ws.Cell(r, 6).Value = "Count";
+            ws.Cell(r, 7).Value = "Sample Paths";
+            StyleHeader(ws, r, 7); r++;
+            foreach (var g in a.Pe.OrderByDescending(x => x.Count))
+            {
+                ws.Cell(r, 1).Value = g.Company ?? "";
+                ws.Cell(r, 2).Value = g.Product ?? "";
+                ws.Cell(r, 3).Value = g.FileVersion ?? "";
+                ws.Cell(r, 4).Value = g.ProductVersion ?? "";
+                ws.Cell(r, 5).Value = g.DotNetVersion ?? "";
+                ws.Cell(r, 6).Value = g.Count;
+                ws.Cell(r, 7).Value = string.Join(" | ", g.Samples);
+                r++;
+            }
+            ws.Columns().AdjustToContents();
+            try { ws.Column(7).Width = Math.Min(100, ws.Column(7).Width); } catch { }
+        }
+
+        // ─────── FINDINGS ───────
+        private static void AddSheetFindings(IXLWorkbook wb, ReportAnalysis a)
+        {
+            var ws = wb.Worksheets.Add("Findings");
+            int r = 1;
+            ws.Cell(r, 1).Value = "Drive"; ws.Cell(r, 2).Value = "Severity";
+            ws.Cell(r, 3).Value = "Rule"; ws.Cell(r, 4).Value = "Title";
+            ws.Cell(r, 5).Value = "Category"; ws.Cell(r, 6).Value = "Target";
+            ws.Cell(r, 7).Value = "File"; ws.Cell(r, 8).Value = "Line";
+            ws.Cell(r, 9).Value = "Evidence"; ws.Cell(r, 10).Value = "CWE";
+            ws.Cell(r, 11).Value = "OWASP"; ws.Cell(r, 12).Value = "Confidence"; ws.Cell(r, 13).Value = "Remediation";
+            StyleHeader(ws, r, 13); r++;
+            foreach (var f in a.AllFindings.OrderByDescending(x => x.Severity).ThenBy(x => x.RuleId))
+            {
+                ws.Cell(r, 1).Value = DriveOf(f.File ?? "");
+                ws.Cell(r, 2).Value = f.Severity.ToString(); SevColor(ws.Cell(r, 2), f.Severity);
+                ws.Cell(r, 3).Value = f.RuleId;
+                ws.Cell(r, 4).Value = f.Title;
+                ws.Cell(r, 5).Value = f.Category;
+                ws.Cell(r, 6).Value = f.Target;
+                ws.Cell(r, 7).Value = f.File ?? "";
+                ws.Cell(r, 8).Value = f.Line ?? 0;
+                ws.Cell(r, 9).Value = f.Evidence;
+                ws.Cell(r, 10).Value = f.Cwe ?? "";
+                ws.Cell(r, 11).Value = f.Owasp ?? "";
+                ws.Cell(r, 12).Value = f.Confidence;
+                ws.Cell(r, 13).Value = f.Remediation;
+                r++;
+            }
+            ws.SheetView.FreezeRows(1);
+            ws.Columns().AdjustToContents();
+            try { ws.Column(7).Width = Math.Min(70, ws.Column(7).Width); ws.Column(9).Width = Math.Min(70, ws.Column(9).Width); ws.Column(13).Width = Math.Min(70, ws.Column(13).Width); } catch { }
+        }
+
+        private static string H(string s) => s == null ? "" : s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+        private static string Trunc(string s, int n) => string.IsNullOrEmpty(s) ? "" : (s.Length <= n ? s : s[..n] + "…");
+        private static int SevCount(Dictionary<Severity, int> d, Severity s) => d.TryGetValue(s, out var v) ? v : 0;
+    }
+
+    // ============================================================
+    // PROGRAM (Main)
+    // ============================================================
+    public static class Program
+    {
+        [STAThread]
+        public static void Main(string[] args)
+        {
+            Console.OutputEncoding = Encoding.UTF8;
+            State.ScanStart = DateTime.Now;
+
+            Severity failOn = Severity.Critical + 1;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i].Equals("--fail-on", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    Enum.TryParse<Severity>(args[i + 1], true, out failOn);
+                else if (args[i] == "-h" || args[i].Equals("--help", StringComparison.OrdinalIgnoreCase))
+                {
+                    Console.WriteLine("ConfigScanner v5.1");
+                    Console.WriteLine("Usage: ConfigScanner [--fail-on <info|low|medium|high|critical>]");
+                    Console.WriteLine("  Interactive: select drives, items, mode and CPU usage in the console.");
+                    return;
+                }
+            }
+
+            State.IsAdmin = OperatingSystem.IsWindows() && HostCollector.IsAdmin();
+
+            // ───────────────────────── BANNER ─────────────────────────
+            AnsiConsole.Write(new FigletText("Yaas-Scanner").Color(Spectre.Console.Color.BlueViolet).Centered());
+            AnsiConsole.MarkupLine("[grey]v5.1 — Windows Config & Secret Scanner[/]");
+            AnsiConsole.MarkupLine($"[grey]Admin: {(State.IsAdmin ? "[green]yes[/]" : "[yellow]no (some checks will be limited)[/]")}[/]\n");
+
+            // ───────────────────────── DRIVES ─────────────────────────
+            var drives = DriveInfo.GetDrives().Where(d => d.IsReady).ToList();
+            if (drives.Count == 0) { AnsiConsole.MarkupLine("[red]No ready drive found.[/]"); return; }
+
+            List<DriveInfo> selectedDrives;
+            bool scanAllDrives = AnsiConsole.Confirm("[yellow]Scan ALL drives?[/] [grey](otherwise pick one or more)[/]", false);
+            if (scanAllDrives) selectedDrives = drives;
+            else
+            {
+                selectedDrives = AnsiConsole.Prompt(
+                    new MultiSelectionPrompt<DriveInfo>()
+                        .Title("[cyan]Select drive(s) to scan[/]")
+                        .NotRequired().PageSize(15)
+                        .InstructionsText("[grey]([blue]<space>[/] toggle, [green]<enter>[/] accept)[/]")
+                        .UseConverter(d => Markup.Escape($"{d.RootDirectory.FullName}  ({FmtBytes(d.AvailableFreeSpace)} free / {FmtBytes(d.TotalSize)})"))
+                        .AddChoices(drives)).ToList();
+            }
+            if (selectedDrives.Count == 0) { AnsiConsole.MarkupLine("[red]No drive selected.[/]"); return; }
+
+            // ───────────────────── FILES / FOLDERS ─────────────────────
+            var textFiles = new List<string>();
+            var binFiles = new List<string>();
+
+            foreach (var drive in selectedDrives)
+            {
+                string root = drive.RootDirectory.FullName;
+                AnsiConsole.WriteLine();
+                AnsiConsole.Write(new Rule($"[cyan]DRIVE: {Markup.Escape(root)}[/]").RuleStyle("cyan"));
+
+                var items = new List<FileSystemInfo>();
+                try
+                {
+                    var di = new DirectoryInfo(root);
+                    foreach (var d in di.GetDirectories())
+                        if (!d.Attributes.HasFlag(FileAttributes.System)) items.Add(d);
+                    foreach (var f in di.GetFiles()) items.Add(f);
+                }
+                catch (Exception ex) { AnsiConsole.MarkupLine($"[red]  Error: {Markup.Escape(ex.Message)}[/]"); continue; }
+                if (items.Count == 0) { AnsiConsole.MarkupLine("[grey]  (empty)[/]"); continue; }
+
+                bool scanAllItems = AnsiConsole.Confirm($"[yellow]Scan ALL items in[/] [green]{Markup.Escape(root)}[/][yellow]?[/]", false);
+                List<FileSystemInfo> chosen;
+                if (scanAllItems) chosen = items;
+                else
+                {
+                    chosen = AnsiConsole.Prompt(
+                        new MultiSelectionPrompt<FileSystemInfo>()
+                            .Title($"[cyan]Select items in {Markup.Escape(root)}[/]")
+                            .NotRequired().PageSize(20)
+                            .InstructionsText("[grey]([blue]<space>[/] toggle, [green]<enter>[/] accept)[/]")
+                            .UseConverter(it => (it is DirectoryInfo ? "[blue][[DIR]][/]  " : "[grey][[FILE]][/] ") + Markup.Escape(it.Name))
+                            .AddChoices(items)).ToList();
+                }
+                if (chosen.Count == 0) { AnsiConsole.MarkupLine("[grey]  (nothing)[/]"); continue; }
+
+                int addedText = 0, addedBin = 0;
+                AnsiConsole.Status()
+                    .Spinner(Spinner.Known.Dots)
+                    .SpinnerStyle(Style.Parse("cyan"))
+                    .Start($"[grey]Collecting files from {Markup.Escape(root)}...[/]", statusCtx =>
+                    {
+                        foreach (var item in chosen)
+                        {
+                            statusCtx.Status($"[grey]Scanning {Markup.Escape(item.Name)}...[/]");
+                            if (item is FileInfo fi)
+                            {
+                                var ext = Path.GetExtension(fi.FullName);
+                                if (FileScanner.TextExts.Contains(ext)) { textFiles.Add(fi.FullName); State.FileToDrive[fi.FullName] = root; addedText++; }
+                                else if (FileScanner.BinExts.Contains(ext)) { binFiles.Add(fi.FullName); State.FileToDrive[fi.FullName] = root; addedBin++; }
+                            }
+                            else if (item is DirectoryInfo dirInfo)
+                            {
+                                var (t, b) = FileScanner.Collect(dirInfo.FullName, 15);
+                                foreach (var f in t) { textFiles.Add(f); State.FileToDrive[f] = root; addedText++; }
+                                foreach (var f in b) { binFiles.Add(f); State.FileToDrive[f] = root; addedBin++; }
+                            }
+                        }
+                    });
+                AnsiConsole.MarkupLine($"[green]  → {addedText} text + {addedBin} binary from this drive[/]");
+            }
+
+            if (textFiles.Count == 0 && binFiles.Count == 0)
+            {
+                AnsiConsole.MarkupLine("[red]No files collected. Aborting.[/]");
+                return;
+            }
+            AnsiConsole.MarkupLine($"\n[green]Total:[/] {textFiles.Count} text + {binFiles.Count} binary files ready to scan.");
+
+            // ───────────────────── SCAN MODE ─────────────────────
+            var modeChoice = AnsiConsole.Prompt(
+                new SelectionPrompt<string>()
+                    .Title("[cyan]Scan mode[/]")
+                    .AddChoices(
+                        "1. Text files only (fast)",
+                        "2. Text + PE version inventory (recommended)",
+                        "3. Full: text + PE + binary strings"));
+            int mode = int.Parse(modeChoice.Substring(0, 1));
+
+            // ───────────────────── CPU THROTTLE ─────────────────────
+            int cores = Environment.ProcessorCount;
+            int maxDop = AnsiConsole.Prompt(
+                new SelectionPrompt<int>()
+                    .Title("[cyan]CPU usage during scan[/] [grey](threads vs cores)[/]")
+                    .UseConverter(n => n switch
+                    {
+                        -1 => $"100% — maximum ({cores} threads)",
+                        -2 => $"70%  — fast (~{Math.Max(1, cores * 70 / 100)} threads)",
+                        -3 => $"50%  — balanced (~{Math.Max(1, cores * 50 / 100)} threads)",
+                        _ => $"30%  — light (~{Math.Max(1, cores * 30 / 100)} threads)"
+                    })
+                    .AddChoices(-1, -2, -3, -4)) switch
+            {
+                -1 => cores,
+                -2 => Math.Max(1, cores * 70 / 100),
+                -3 => Math.Max(1, cores * 50 / 100),
+                _ => Math.Max(1, cores * 30 / 100),
+            };
+
+            // ───────────────────── OUTPUT DIR ─────────────────────
+            var defaultOut = Path.Combine(Environment.CurrentDirectory, $"scan_{DateTime.Now:yyyyMMdd_HHmmss}");
+            var outDir = AnsiConsole.Ask("[cyan]Output directory?[/] [grey](Enter = default)[/]", defaultOut);
+            if (string.IsNullOrWhiteSpace(outDir)) outDir = defaultOut;
+            try { Directory.CreateDirectory(outDir); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]Cannot create {Markup.Escape(outDir)}: {Markup.Escape(ex.Message)}[/]"); return; }
+            string outBase = Path.Combine(outDir, "report");
+
+            // ───────────────────── READY ─────────────────────
+            AnsiConsole.WriteLine();
+            var readyTable = new Table().Border(TableBorder.Rounded).Title("[green]Ready to scan[/]");
+            readyTable.AddColumn("Setting"); readyTable.AddColumn("Value");
+            readyTable.AddRow("Drives", string.Join(", ", selectedDrives.Select(d => Markup.Escape(d.RootDirectory.FullName))));
+            readyTable.AddRow("Text files", textFiles.Count.ToString());
+            readyTable.AddRow("Binary files", binFiles.Count.ToString());
+            readyTable.AddRow("Mode", modeChoice);
+            readyTable.AddRow("Threads", $"{maxDop} / {cores}");
+            readyTable.AddRow("Output", Markup.Escape(outDir));
+            AnsiConsole.Write(readyTable);
+            AnsiConsole.MarkupLine("\n[grey]Press [red]ESC[/] during scan to abort and write a partial report.[/]\n");
+
+            // ───────────────────── ESC LISTENER ─────────────────────
+            var cts = new CancellationTokenSource();
+            bool escPressed = false;
+            var kbThread = new Thread(() =>
+            {
+                while (!cts.Token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        if (Console.KeyAvailable)
+                        {
+                            var k = Console.ReadKey(true);
+                            if (k.Key == ConsoleKey.Escape) { escPressed = true; break; }
+                        }
+                    }
+                    catch { }
+                    Thread.Sleep(60);
+                }
+            })
+            { IsBackground = true };
+            kbThread.Start();
+
+            // ───────────────────── PROGRESS: COLLECT + SCAN ─────────────────────
+            bool cancelled = false;
+            AnsiConsole.Progress()
+                .AutoClear(false)
+                .HideCompleted(false)
+                .Columns(new ProgressColumn[]
+                {
+                new TaskDescriptionColumn(),
+                new ProgressBarColumn(),
+                new PercentageColumn(),
+                new ElapsedTimeColumn(),
+                new SpinnerColumn(),
+                })
+                .Start(ctx =>
+                {
+                    // Collectors — only now, after the user has chosen everything
+                    if (OperatingSystem.IsWindows())
+                    {
+                        var tHost = ctx.AddTask("[cyan]Host security settings[/]", maxValue: 1);
+                        try { HostCollector.Collect(); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]Host: {Markup.Escape(ex.Message)}[/]"); }
+                        tHost.Value = 1;
+                        if (escPressed) { cancelled = true; return; }
+
+                        var tIis = ctx.AddTask("[cyan]IIS configuration[/]", maxValue: 1);
+                        try { IisCollector.Collect(); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]IIS: {Markup.Escape(ex.Message)}[/]"); }
+                        tIis.Value = 1;
+                        if (escPressed) { cancelled = true; return; }
+
+                        var tNet = ctx.AddTask("[cyan]Firewall & listeners[/]", maxValue: 1);
+                        try { NetworkCollector.Collect(); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]Net: {Markup.Escape(ex.Message)}[/]"); }
+                        tNet.Value = 1;
+                        if (escPressed) { cancelled = true; return; }
+
+                        var tHrp = ctx.AddTask("[cyan]User profile credentials[/]", maxValue: 1);
+                        try { HighRiskPaths.Scan(); } catch { }
+                        tHrp.Value = 1;
+                        if (escPressed) { cancelled = true; return; }
+                    }
+
+                    // Text files
+                    if (textFiles.Count > 0)
+                    {
+                        var tText = ctx.AddTask($"[green]Text files ({textFiles.Count})[/]", maxValue: textFiles.Count);
+                        int done = 0;
+                        try
+                        {
+                            Parallel.ForEach(textFiles, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, f =>
+                            {
+                                if (escPressed) return;
+                                try
+                                {
+                                    var drive = State.FileToDrive.TryGetValue(f, out var d) ? d : "?";
+                                    FileScanner.ScanTextFile(f, drive);
+                                    FileScanner.ScanJsonFile(f, drive);
+                                    FileScanner.ScanXmlFile(f, drive);
+                                }
+                                catch { }
+                                int n = Interlocked.Increment(ref done);
+                                lock (tText) tText.Value = Math.Min(n, tText.MaxValue);
+                            });
+                        }
+                        catch { }
+                        tText.Value = tText.MaxValue;
+                        if (escPressed) { cancelled = true; return; }
+                    }
+
+                    // PE inventory
+                    if (mode >= 2 && binFiles.Count > 0)
+                    {
+                        var tPe = ctx.AddTask($"[yellow]PE inventory ({binFiles.Count})[/]", maxValue: binFiles.Count);
+                        int done = 0;
+                        try
+                        {
+                            Parallel.ForEach(binFiles, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, f =>
+                            {
+                                if (escPressed) return;
+                                try { PeInventory.Process(f); } catch { }
+                                int n = Interlocked.Increment(ref done);
+                                lock (tPe) tPe.Value = Math.Min(n, tPe.MaxValue);
+                            });
+                        }
+                        catch { }
+                        tPe.Value = tPe.MaxValue;
+                        if (escPressed) { cancelled = true; return; }
+                    }
+
+                    // Binary strings
+                    if (mode == 3 && binFiles.Count > 0)
+                    {
+                        var tStr = ctx.AddTask($"[yellow]Binary strings ({binFiles.Count})[/]", maxValue: binFiles.Count);
+                        int done = 0;
+                        try
+                        {
+                            Parallel.ForEach(binFiles, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, f =>
+                            {
+                                if (escPressed) return;
+                                try { BinaryStrings.Scan(f, State.FileToDrive.TryGetValue(f, out var d) ? d : "?"); } catch { }
+                                int n = Interlocked.Increment(ref done);
+                                lock (tStr) tStr.Value = Math.Min(n, tStr.MaxValue);
+                            });
+                        }
+                        catch { }
+                        tStr.Value = tStr.MaxValue;
+                        if (escPressed) { cancelled = true; return; }
+                    }
+
+                    // file-exists rules
+                    var tFileEx = ctx.AddTask("[cyan]File-existence rules[/]", maxValue: Math.Max(1, selectedDrives.Count));
+                    foreach (var d in selectedDrives)
+                    {
+                        if (escPressed) break;
+                        try { FileScanner.RunFileExistsRules(d.RootDirectory.FullName, d.RootDirectory.FullName); } catch { }
+                        tFileEx.Increment(1);
+                    }
+                    tFileEx.Value = tFileEx.MaxValue;
+                    if (escPressed) { cancelled = true; return; }
+
+                    // Builtin checks
+                    var tChecks = ctx.AddTask("[cyan]Builtin security checks[/]", maxValue: 1);
+                    try { Checks.RunAll(); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]Checks: {Markup.Escape(ex.Message)}[/]"); }
+                    tChecks.Value = 1;
+                });
+
+            cts.Cancel();
+            State.ScanEnd = DateTime.Now;
+
+            if (cancelled) AnsiConsole.MarkupLine("\n[yellow]⚠ Aborted — writing partial reports...[/]");
+            else AnsiConsole.MarkupLine("\n[green]✓ Scan complete.[/]");
+
+            // ───────────────────── ANALYSIS + REPORTS ─────────────────────
+            AnsiConsole.MarkupLine("[grey]Building analysis & writing reports...[/]");
+            var analysis = Analyzer.Build();
+
+            try { ReportWriter.WriteTxt(outBase + ".txt", analysis); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]TXT:   {Markup.Escape(ex.Message)}[/]"); }
+            try { ReportWriter.WriteCsv(outBase + ".csv", analysis); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]CSV:   {Markup.Escape(ex.Message)}[/]"); }
+            try { ReportWriter.WriteJson(outBase + ".json", analysis); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]JSON:  {Markup.Escape(ex.Message)}[/]"); }
+            try { ReportWriter.WriteHtml(outBase + ".html", analysis); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]HTML:  {Markup.Escape(ex.Message)}[/]"); }
+            try { ReportWriter.WriteSarif(outBase + ".sarif", analysis); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]SARIF: {Markup.Escape(ex.Message)}[/]"); }
+            try { ReportWriter.WriteExcel(outBase + ".xlsx", analysis); } catch (Exception ex) { AnsiConsole.MarkupLine($"[red]XLSX:  {Markup.Escape(ex.Message)}[/]"); }
+
+            // ───────────────────── SUMMARY ─────────────────────
+            var sum = new Table().Border(TableBorder.Rounded).Title(cancelled ? "[yellow]Scan Aborted (partial)[/]" : "[green]Scan Complete[/]");
+            sum.AddColumn("Item"); sum.AddColumn("Value");
+            sum.AddRow("Total findings", $"[yellow]{analysis.AllFindings.Count}[/]");
+            sum.AddRow("Critical", SevColored(analysis.SevSummary, Severity.Critical, "red"));
+            sum.AddRow("High", SevColored(analysis.SevSummary, Severity.High, "orange3"));
+            sum.AddRow("Medium", SevColored(analysis.SevSummary, Severity.Medium, "yellow"));
+            sum.AddRow("Low", SevColored(analysis.SevSummary, Severity.Low, "green"));
+            sum.AddRow("Info", SevColored(analysis.SevSummary, Severity.Info, "grey"));
+            sum.AddRow("Duration", $"{(State.ScanEnd - State.ScanStart).TotalSeconds:0.0}s");
+            sum.AddRow("Threads used", $"{maxDop}/{cores}");
+            sum.AddRow("XLSX", Markup.Escape(outBase + ".xlsx"));
+            sum.AddRow("HTML", Markup.Escape(outBase + ".html"));
+            sum.AddRow("SARIF", Markup.Escape(outBase + ".sarif"));
+            sum.AddRow("TXT / CSV / JSON", Markup.Escape(outBase + ".*"));
+            AnsiConsole.Write(sum);
+
+            AnsiConsole.MarkupLine("\n[grey]Press any key to exit...[/]");
+            try { Console.ReadKey(); } catch { }
+
+            Environment.ExitCode = analysis.AllFindings.Any(f => f.Severity >= failOn) ? 2 : 0;
+        }
+
+        private static string SevColored(Dictionary<Severity, int> d, Severity s, string color) =>
+            d.TryGetValue(s, out var n) && n > 0 ? $"[{color}]{n}[/]" : "[grey]0[/]";
+
+        private static string FmtBytes(long b)
+        {
+            string[] u = { "B", "KB", "MB", "GB", "TB" };
+            double v = b; int i = 0;
+            while (v >= 1024 && i < u.Length - 1) { v /= 1024; i++; }
+            return $"{v:0.0} {u[i]}";
+        }
+    }
+}
